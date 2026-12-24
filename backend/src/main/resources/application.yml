@@ -17,3 +17,22 @@ spring:
 mybatis-plus:
   configuration:
     map-underscore-to-camel-case: true
+
+dramaai:
+  llm:
+    provider: ${DRAMAAI_LLM_PROVIDER:mock}
+    mock:
+      fault: ${DRAMAAI_LLM_MOCK_FAULT:none}
+    openai:
+      base-url: ${OPENAI_BASE_URL:https://api.openai.com/v1}
+      api-key: ${OPENAI_API_KEY:}
+      model: ${OPENAI_MODEL:your-model}
+      connect-timeout: ${OPENAI_CONNECT_TIMEOUT:5s}
+      read-timeout: ${OPENAI_READ_TIMEOUT:30s}
+  storyboard:
+    min-shots: ${DRAMAAI_STORYBOARD_MIN_SHOTS:1}
+    max-shots: ${DRAMAAI_STORYBOARD_MAX_SHOTS:8}
+    narration-min-len: ${DRAMAAI_STORYBOARD_NARRATION_MIN_LEN:1}
+    narration-max-len: ${DRAMAAI_STORYBOARD_NARRATION_MAX_LEN:300}
+    max-repair-rounds: ${DRAMAAI_STORYBOARD_MAX_REPAIR_ROUNDS:2}
+    enable-fallback: ${DRAMAAI_STORYBOARD_ENABLE_FALLBACK:false}

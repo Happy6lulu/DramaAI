@@ -44,7 +44,7 @@ public class ProjectController {
     @PutMapping("/{projectId}/shots/{shotId}")
     public Result<ShotResponse> updateShot(@PathVariable @Positive(message = INVALID_ID) long projectId,
                                           @PathVariable @Positive(message = INVALID_ID) long shotId,
-                                          @Valid @RequestBody UpdateShotRequest request) {
+                                          @RequestBody UpdateShotRequest request) {
         return Result.success(projectService.updateShot(projectId, shotId, request));
     }
 

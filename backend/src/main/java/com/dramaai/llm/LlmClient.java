@@ -3,11 +3,8 @@ package com.dramaai.llm;
 import java.util.List;
 
 public interface LlmClient {
-    List<ShotDraft> generateStoryboard(StoryboardInput input);
+    String splitToShots(String novelText, String styleAnchor, String characterAnchor);
 
-    record StoryboardInput(String title, String novelText, String styleAnchor, String characterAnchor) {
-    }
-
-    record ShotDraft(String narrationText, String imagePrompt, String cameraMotion) {
-    }
+    String repairSingleShot(ShotDraftDTO oldShot, List<ValidationError> errors,
+                            String styleAnchor, String characterAnchor);
 }

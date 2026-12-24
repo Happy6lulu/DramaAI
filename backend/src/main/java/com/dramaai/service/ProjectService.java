@@ -10,6 +10,10 @@ import com.dramaai.entity.GenTaskLog;
 import com.dramaai.entity.StoryProject;
 import com.dramaai.entity.StoryShot;
 import com.dramaai.enums.ProjectStatus;
+import com.dramaai.enums.ShotStatus;
+import com.dramaai.llm.ShotDraftDTO;
+import com.dramaai.llm.ShotValidator;
+import com.dramaai.llm.ValidationError;
 import com.dramaai.mapper.GenTaskLogMapper;
 import com.dramaai.mapper.StoryProjectMapper;
 import com.dramaai.mapper.StoryShotMapper;
@@ -29,6 +33,7 @@ public class ProjectService {
     private final StoryProjectMapper projectMapper;
     private final StoryShotMapper shotMapper;
     private final GenTaskLogMapper logMapper;
+    private final ShotValidator shotValidator;
 
     @Transactional
     public ProjectResponse create(CreateProjectRequest request) {
@@ -56,17 +61,43 @@ public class ProjectService {
 
     @Transactional
     public ShotResponse updateShot(long projectId, long shotId, UpdateShotRequest request) {
-        int updated = shotMapper.update(null, Wrappers.<StoryShot>lambdaUpdate()
+        lockProject(projectId);
+        StoryShot shot = requireShot(projectId, shotId);
+        List<ValidationError> errors = shotValidator.validateShot(new ShotDraftDTO(
+                shot.getShotIndex(), request.narrationText(), request.imagePrompt(), request.cameraMotion()));
+        if (!errors.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, errors.stream().map(ValidationError::reason)
+                    .collect(Collectors.joining("；")));
+        }
+        shotMapper.update(null, Wrappers.<StoryShot>lambdaUpdate()
                 .eq(StoryShot::getId, shotId)
                 .eq(StoryShot::getProjectId, projectId)
                 .set(StoryShot::getNarrationText, request.narrationText())
                 .set(StoryShot::getImagePrompt, request.imagePrompt())
                 .set(StoryShot::getCameraMotion, request.cameraMotion())
+                .set(shot.getStatus() == ShotStatus.VALIDATION_ERROR, StoryShot::getStatus, ShotStatus.PENDING)
                 .setIncrBy(StoryShot::getVersion, 1));
-        if (updated == 0) {
+        return ShotResponse.from(requireShot(projectId, shotId));
+    }
+
+    public StoryShot requireShot(long projectId, long shotId) {
+        StoryShot shot = shotMapper.selectOne(Wrappers.<StoryShot>lambdaQuery()
+                .eq(StoryShot::getId, shotId)
+                .eq(StoryShot::getProjectId, projectId));
+        if (shot == null) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "项目下没有该分镜");
         }
-        return ShotResponse.from(shotMapper.selectById(shotId));
+        return shot;
+    }
+
+    // All storyboard mutations take this lock in their surrounding transaction.
+    public StoryProject lockProject(long projectId) {
+        StoryProject project = projectMapper.selectOne(Wrappers.<StoryProject>lambdaQuery()
+                .eq(StoryProject::getId, projectId).last("FOR UPDATE"));
+        if (project == null) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "项目不存在");
+        }
+        return project;
     }
 
     @Transactional(readOnly = true)

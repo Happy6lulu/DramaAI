@@ -1,4 +1,4 @@
 /**
- * Extension point for workflow state transitions, change rules, and partial reruns.
+ * Storyboard generation, validation, and targeted repair workflows.
  */
 package com.dramaai.workflow;
