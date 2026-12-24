@@ -1,0 +1,11 @@
+package com.dramaai.dto;
+
+public record Result<T>(int code, String message, T data) {
+    public static <T> Result<T> success(T data) {
+        return new Result<>(0, "OK", data);
+    }
+
+    public static Result<Void> error(int code, String message) {
+        return new Result<>(code, message, null);
+    }
+}
