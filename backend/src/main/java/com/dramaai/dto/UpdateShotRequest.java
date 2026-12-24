@@ -1,9 +1,15 @@
 package com.dramaai.dto;
 
 import com.dramaai.llm.StoryboardText;
+import jakarta.validation.constraints.NotNull;
 
-public record UpdateShotRequest(String narrationText, String imagePrompt, String cameraMotion) {
+public record UpdateShotRequest(@NotNull String narrationText, @NotNull String imagePrompt, @NotNull String cameraMotion) {
     public UpdateShotRequest {
-        narrationText = StoryboardText.trim(narrationText);
+        if (narrationText != null) {
+            narrationText = StoryboardText.trim(narrationText);
+        }
+        if (cameraMotion != null) {
+            cameraMotion = StoryboardText.trim(cameraMotion);
+        }
     }
 }

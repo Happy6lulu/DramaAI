@@ -25,19 +25,24 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -56,11 +61,12 @@ class StoryboardWorkflowTest {
             {"shot_index":2,"image_prompt":""}
             """;
 
-    private final ProjectService projects = mock(ProjectService.class);
     private final StoryProjectMapper projectMapper = mock(StoryProjectMapper.class);
     private final StoryShotMapper shotMapper = mock(StoryShotMapper.class);
     private final GenTaskLogMapper logMapper = mock(GenTaskLogMapper.class);
     private final LlmClient llm = mock(LlmClient.class);
+    private final ProjectService projects = spy(new ProjectService(projectMapper, shotMapper, logMapper,
+            new ShotValidator(new StoryboardProperties(1, 8, 1, 300, 2, false)), new DirtyInvalidationPlanner()));
 
     @BeforeAll
     static void initializeLambdaColumns() {
@@ -78,7 +84,7 @@ class StoryboardWorkflowTest {
         project.setNovelText("小说");
         project.setStyleAnchor("画风");
         project.setCharacterAnchor("角色");
-        when(projects.lockProject(9L)).thenReturn(project);
+        doReturn(project).when(projects).lockProject(9L);
         when(llm.splitToShots("小说", "画风", "角色")).thenReturn(TWO_SHOTS);
         when(shotMapper.insert(any(StoryShot.class))).thenAnswer(call -> {
             StoryShot shot = call.getArgument(0);
@@ -166,8 +172,20 @@ class StoryboardWorkflowTest {
     }
 
     @Test
+    void protectsMediaShotsEvenAfterAnEditReturnsThemToPending() {
+        when(shotMapper.selectList(any())).thenReturn(List.of(clean()));
+        when(logMapper.exists(any())).thenReturn(true);
+
+        var conflict = assertThrows(ResponseStatusException.class, () -> workflow(false).generateStoryboard(9L));
+
+        assertEquals(HttpStatus.CONFLICT, conflict.getStatusCode());
+        verify(shotMapper, never()).delete(any());
+        verify(llm, never()).splitToShots(any(), any(), any());
+    }
+
+    @Test
     void manualRepairCallsOneShotOnce() {
-        when(projects.requireShot(9L, 102L)).thenReturn(problem("", 1), problem("女子站在雨中", 2));
+        doReturn(problem("", 1), problem("女子站在雨中", 2)).when(projects).requireShot(9L, 102L);
         when(llm.repairSingleShot(any(), any(), any(), any())).thenReturn(FIX);
         var result = workflow(true).repairShot(9L, 102L);
         assertEquals(2, result.shot().version());

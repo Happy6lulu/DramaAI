@@ -19,6 +19,41 @@ mybatis-plus:
     map-underscore-to-camel-case: true
 
 dramaai:
+  media:
+    provider: ${DRAMAAI_MEDIA_PROVIDER:mock}
+    storage-dir: ${DRAMAAI_MEDIA_STORAGE_DIR:./data}
+    subtitle-max-chars: ${DRAMAAI_MEDIA_SUBTITLE_MAX_CHARS:16}
+    siliconflow:
+      base-url: ${SILICONFLOW_BASE_URL:https://api.siliconflow.cn/v1}
+      api-key: ${SILICONFLOW_API_KEY:}
+      image-model: Kwai-Kolors/Kolors
+      image-size: 720x1280
+      tts-model: FunAudioLLM/CosyVoice2-0.5B
+      tts-voice: FunAudioLLM/CosyVoice2-0.5B:alex
+      tts-sample-rate: 44100
+      tts-speed: 1.0
+      timeout-seconds: 60
+      max-retries: 2
+    video:
+      width: 720
+      height: 1280
+      fps: 25
+      video-codec: libx264
+      pixel-format: yuv420p
+      video-track-timescale: 12800
+      audio-codec: aac
+      audio-sample-rate: 44100
+      audio-channels: 2
+      audio-bitrate: 128k
+      burn-subtitles: true
+      subtitle-font: Microsoft YaHei
+      ffmpeg-path: ffmpeg
+      ffprobe-path: ffprobe
+      timeout-seconds: 120
+    mock:
+      fault-mode: ${DRAMAAI_MEDIA_MOCK_FAULT_MODE:none}
+      fault-shot-index: ${DRAMAAI_MEDIA_MOCK_FAULT_SHOT_INDEX:2}
+      fault-step: ${DRAMAAI_MEDIA_MOCK_FAULT_STEP:IMAGE}
   llm:
     provider: ${DRAMAAI_LLM_PROVIDER:mock}
     mock:

@@ -1,5 +1,6 @@
 target/
 generated/
+data/
 *.mp4
 *.mp3
 application-local.yml

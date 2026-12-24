@@ -4,7 +4,9 @@ import com.dramaai.dto.CreateProjectRequest;
 import com.dramaai.dto.ProjectResponse;
 import com.dramaai.dto.Result;
 import com.dramaai.dto.ShotResponse;
+import com.dramaai.dto.StepMetrics;
 import com.dramaai.dto.TaskLogResponse;
+import com.dramaai.dto.UpdateAnchorsRequest;
 import com.dramaai.dto.UpdateShotRequest;
 import com.dramaai.service.ProjectService;
 import jakarta.validation.Valid;
@@ -44,12 +46,23 @@ public class ProjectController {
     @PutMapping("/{projectId}/shots/{shotId}")
     public Result<ShotResponse> updateShot(@PathVariable @Positive(message = INVALID_ID) long projectId,
                                           @PathVariable @Positive(message = INVALID_ID) long shotId,
-                                          @RequestBody UpdateShotRequest request) {
+                                          @Valid @RequestBody UpdateShotRequest request) {
         return Result.success(projectService.updateShot(projectId, shotId, request));
+    }
+
+    @PutMapping("/{projectId}/anchors")
+    public Result<ProjectResponse> updateAnchors(@PathVariable @Positive(message = INVALID_ID) long projectId,
+                                                 @RequestBody UpdateAnchorsRequest request) {
+        return Result.success(projectService.updateAnchors(projectId, request));
     }
 
     @GetMapping("/{projectId}/logs")
     public Result<List<TaskLogResponse>> getLogs(@PathVariable @Positive(message = INVALID_ID) long projectId) {
         return Result.success(projectService.getLogs(projectId));
+    }
+
+    @GetMapping("/{projectId}/metrics")
+    public Result<List<StepMetrics>> getMetrics(@PathVariable @Positive(message = INVALID_ID) long projectId) {
+        return Result.success(projectService.getMetrics(projectId));
     }
 }

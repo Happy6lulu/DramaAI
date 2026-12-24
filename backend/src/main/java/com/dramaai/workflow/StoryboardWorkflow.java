@@ -52,7 +52,9 @@ public class StoryboardWorkflow {
         StoryProject project = projects.lockProject(projectId);
         requireEditableProject(project);
         List<StoryShot> oldShots = loadShots(projectId);
-        if (oldShots.stream().anyMatch(shot -> shot.getStatus() != ShotStatus.PENDING
+        boolean hadMediaRun = !oldShots.isEmpty() && logMapper.exists(Wrappers.<GenTaskLog>lambdaQuery()
+                .eq(GenTaskLog::getProjectId, projectId).eq(GenTaskLog::getStepType, StepType.TTS));
+        if (hadMediaRun || oldShots.stream().anyMatch(shot -> shot.getStatus() != ShotStatus.PENDING
                 && shot.getStatus() != ShotStatus.VALIDATION_ERROR)) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "项目已有进入媒体阶段的分镜");
         }
@@ -77,7 +79,7 @@ public class StoryboardWorkflow {
         boolean fallbackApplied = false;
         if (settings.enableFallback()) {
             for (StoryShot shot : pendingRepair) {
-                fallbackApplied |= applyFallback(projectId, shot);
+                fallbackApplied |= applyFallback(project, shot);
             }
         }
 
@@ -148,7 +150,7 @@ public class StoryboardWorkflow {
                     repairField(errors, "camera_motion") ? proposed.cameraMotion() : old.cameraMotion());
             List<ValidationError> remaining = validator.validateShot(repaired);
             if (remaining.isEmpty()) {
-                updateRepaired(shot, repaired);
+                projects.persistShotEdit(project, shot, repaired, true);
             }
             logTask(project.getId(), shot.getId(), StepType.LLM_REPAIR, started, validationStatus(remaining),
                     describe(remaining));
@@ -159,17 +161,17 @@ public class StoryboardWorkflow {
         }
     }
 
-    private boolean applyFallback(long projectId, StoryShot shot) {
+    private boolean applyFallback(StoryProject project, StoryShot shot) {
         long started = System.nanoTime();
         ShotDraftDTO draft = fallback.apply(draftOf(shot));
         List<ValidationError> errors = validator.validateShot(draft);
         if (!errors.isEmpty()) {
-            logTask(projectId, shot.getId(), StepType.LLM_REPAIR, started, "VALIDATION_ERROR",
+            logTask(project.getId(), shot.getId(), StepType.LLM_REPAIR, started, "VALIDATION_ERROR",
                     "模板兜底后仍有错误：" + describe(errors));
             return false;
         }
-        updateRepaired(shot, draft);
-        logTask(projectId, shot.getId(), StepType.LLM_REPAIR, started, "SUCCESS", "已应用模板兜底");
+        projects.persistShotEdit(project, shot, draft, true);
+        logTask(project.getId(), shot.getId(), StepType.LLM_REPAIR, started, "SUCCESS", "已应用模板兜底");
         return true;
     }
 
@@ -201,21 +203,6 @@ public class StoryboardWorkflow {
             }
         }
         return pending;
-    }
-
-    private void updateRepaired(StoryShot shot, ShotDraftDTO draft) {
-        int updated = shotMapper.update(null, Wrappers.<StoryShot>lambdaUpdate()
-                .eq(StoryShot::getId, shot.getId())
-                .eq(StoryShot::getProjectId, shot.getProjectId())
-                .eq(StoryShot::getStatus, ShotStatus.VALIDATION_ERROR)
-                .set(StoryShot::getNarrationText, draft.narrationText())
-                .set(StoryShot::getImagePrompt, draft.imagePrompt())
-                .set(StoryShot::getCameraMotion, draft.cameraMotion())
-                .set(StoryShot::getStatus, ShotStatus.PENDING)
-                .setIncrBy(StoryShot::getVersion, 1));
-        if (updated != 1) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "分镜状态已被更新，请重新查询");
-        }
     }
 
     private List<StoryShot> loadShots(long projectId) {

@@ -1,6 +1,6 @@
-# DramaAI 后端 · 阶段 2
+# DramaAI 后端 · 阶段 4
 
-后端使用 JDK 21、Spring Boot 3.5.16、MyBatis-Plus 3.5.17、MySQL 8.0、Jackson 和 Lombok。阶段 2 提供分镜拆解、全量错题本、自动与手动定向修复。默认使用本地 Mock。现有 Vite 前端继续运行自己的演示流程。
+后端使用 JDK 21、Spring Boot 3.5.16、MyBatis-Plus 3.5.17、MySQL 8.0、Jackson 和 Lombok。支持分镜拆解、定向修复、硅基流动媒体生成、镜头级重跑和 FFmpeg 流复制拼接。默认使用本地 Mock。
 
 ## 建库与启动
 
@@ -31,7 +31,7 @@ $mvn = (Get-ChildItem "$env:USERPROFILE\.m2\wrapper\dists\apache-maven-3.10.0-bi
 $env:DB_URL = 'jdbc:mysql://127.0.0.1:3306/dramaai'
 $env:DB_USERNAME = 'dramaai'
 $env:DB_PASSWORD = 'replace-with-your-local-password'
-& $mvn test
+& $mvn -q -o test
 & $mvn spring-boot:run
 ```
 
@@ -70,18 +70,100 @@ Mock 可用 `wrapped-json` 返回带前后说明和代码围栏的 JSON。设为
 | `GET /api/projects/{id}` | 查询项目及按镜号升序排列的分镜 |
 | `POST /api/projects/{projectId}/storyboard/generate` | 同步拆解、校验、定向修复，返回 `project_id`、`project_status`、`total_shots`、`repair_rounds`、`fallback_applied`、`remaining_errors`、`shots` |
 | `POST /api/projects/{projectId}/shots/{shotId}/repair` | 对一个 `VALIDATION_ERROR` 镜头尝试一次修复，返回 `shot` 和 `remaining_errors`。成功后版本加一，失败时保留原行并返回错误。对无可修复问题的镜头返回 409 |
-| `PUT /api/projects/{projectId}/shots/{shotId}` | 人工提交完整的 `narration_text`、`image_prompt`、`camera_motion`。校验有效时版本加一，曾经有错误的镜头变为 `PENDING` |
+| `PUT /api/projects/{projectId}/shots/{shotId}` | 人工提交完整的 `narration_text`、`image_prompt`、`camera_motion`。保存时版本加一，按字段失效规则清理产物。可保存的校验错误会将镜头标为 `VALIDATION_ERROR` |
+| `PUT /api/projects/{projectId}/anchors` | 提交 `style_anchor` 和／或 `character_anchor`，返回更新后的项目详情。使用空字符串可清空对应锚点 |
+| `POST /api/projects/{projectId}/video/generate` | 按镜号处理分镜，执行缺失步骤并复用已有产物 |
+| `POST /api/projects/{projectId}/shots/{shotId}/retry` | 补跑指定镜头。该项目全部镜头视频就绪时自动拼接或复用成片 |
+| `GET /api/projects/{projectId}/metrics` | 按 `step_type` 返回已有日志的总次数 `total_count`、执行次数 `executed_count`、复用次数 `reused_count`、失败次数 `failed_count`、总耗时 `total_cost_ms`、复用率 `reuse_rate` |
 | `GET /api/projects/{projectId}/logs` | 按 `created_at`、`id` 倒序返回任务日志 |
 
-分镜开始拆解时项目进入 `STORYBOARDING`。拆解产出后继续保持 `STORYBOARDING`，表示分镜待确认，即使错题本仍有错误。合格镜头为 `PENDING`，等待后续阶段触发生成。初次入库的版本为 1，自动、手动或模板修复通过时才递增问题镜头的版本。每次 LLM 调用写一条日志，修复日志绑定实际 `shot_id`。模板兜底也使用 `LLM_REPAIR` 记录，并在日志消息标明来源。
+分镜开始拆解时项目进入 `STORYBOARDING`。拆解产出后继续保持 `STORYBOARDING`，表示分镜待确认，即使错题本仍有错误。合格镜头为 `PENDING`，等待媒体生成。初次入库的版本为 1，成功修复、人工保存和锚点失效都会递增涉及镜头的版本。每次 LLM 调用写一条日志，修复日志绑定实际 `shot_id`。模板兜底也使用 `LLM_REPAIR` 记录，并在日志消息标明来源。
 
 非法 JSON 最多再拆解一次，无法解析、模型调用失败或全局结构错误会将项目置为 `FAILED`，返回 HTTP 422。该响应仍包含 `data.remaining_errors`，`shot_index: null` 表示全局错误。`data.shots` 返回上次保存的分镜列表。其他接口失败保留 `data: null`。默认关闭兜底，逐镜错误保留在 `remaining_errors`，供人工编辑。
 
 生成、手动修复与人工编辑按项目串行写入。整个生成请求使用一个事务，读取接口在提交前看到上一份已提交的分镜。重新拆解时，在新结果结构合法后替换原有待生成草稿，历史任务日志保留，指向被替换行的 `shot_id` 清空。已经进入媒体阶段的项目或分镜受到替换保护。
 
+## 媒体状态与失效规则
+
+| 实质变更 | 清理的镜头产物 | 校验通过后的镜头状态 |
+| --- | --- | --- |
+| 台词 `narration_text` | 配音 URL、配音时长、字幕和镜头视频 | `PENDING` |
+| 画面词 `image_prompt` | 图片和镜头视频 | 有配音为 `AUDIO_DONE`，其余为 `PENDING` |
+| 运镜 `camera_motion` | 镜头视频 | 配音和图片齐备为 `IMAGE_DONE`，仅有配音为 `AUDIO_DONE`，其余为 `PENDING` |
+| 画风或角色锚点 | 全部分镜的图片和镜头视频 | 保留 `VALIDATION_ERROR`。其余镜头有配音为 `AUDIO_DONE`，无配音为 `PENDING` |
+
+比较字段时忽略首尾空白。修改多个字段时取失效集合的并集，手动修复使用同一规则。发生失效时成片 URL 清空，总时长归零，已完成项目回到 `STORYBOARDING`。生图调用前拼接画风与角色锚点，镜头的 `image_prompt` 保留可编辑的原始内容。
+
+生成接口和单镜续跑接口都返回 `project_status`、`total_duration_ms`、`final_video_url`、`executed_steps`、`reused_steps`、`failed_shots` 和 `concat_error`。项目没有分镜或存在 `VALIDATION_ERROR` 时返回 HTTP 422，错误消息列出有校验错误的镜头 ID。媒体步骤失败时，响应中的 `failed_shots` 带有本次失败镜头、步骤和错误信息。已成功的产物随该请求提交，供下一次复用。拼接失败时从 `concat_error` 查询原因，下一次生成可复用已渲染的镜头。单镜续跑后若仍有镜头待生成，项目回到 `STORYBOARDING`，若仍有失败镜头则为 `FAILED`。
+
+执行次数包含调用失败的步骤。复用记为 `DONE`，耗时为零。复用率为复用次数除以总次数，取值为 0–1。Mock 字幕为空 JSON 数组。真实媒体模式用 ffprobe 读取 MP3 时长，按中英文标点和有效字符权重生成 `[{text,startMs,endMs}]` 和 UTF-8 SRT。字幕默认每段最多 16 字，可用 `DRAMAAI_MEDIA_SUBTITLE_MAX_CHARS` 调整。
+
+| 媒体配置项 | 环境变量 | 默认值 |
+| --- | --- | --- |
+| `dramaai.media.provider` | `DRAMAAI_MEDIA_PROVIDER` | `mock` |
+| `dramaai.media.mock.fault-mode` | `DRAMAAI_MEDIA_MOCK_FAULT_MODE` | `none` |
+| `dramaai.media.mock.fault-shot-index` | `DRAMAAI_MEDIA_MOCK_FAULT_SHOT_INDEX` | `2` |
+| `dramaai.media.mock.fault-step` | `DRAMAAI_MEDIA_MOCK_FAULT_STEP` | `IMAGE` |
+
+Mock 产物使用确定性的 `mock://` 标识。将故障模式设为 `once` 可在每个匹配镜头的指定步骤首次调用时模拟失败，设为 `always` 可持续模拟失败。可选步骤为 `TTS`、`IMAGE`、`FFMPEG_SHOT`。重启进程会重置 `once` 注入记录。
+
+## 硅基流动与 FFmpeg
+
+Windows 下可通过 WinGet 安装 FFmpeg，随后打开新终端检查版本。需要支持 `libx264`、`aac` 和用于烧录字幕的 `libass`。[FFmpeg 下载页](https://ffmpeg.org/download.html) · [Gyan Windows 构建](https://www.gyan.dev/ffmpeg/builds/)
+
+```powershell
+winget install --id Gyan.FFmpeg --exact
+ffmpeg -version
+ffprobe -version
+```
+
+在本地配置 `SILICONFLOW_API_KEY` 后，将以下模板用于 `src/main/resources/application-local.yml`，并启动 `local` profile。使用已按「建库与启动」初始化的 MySQL 数据库。LLM 沿用 OpenAI 兼容的 `model` 和 `messages` 请求，生图和语音分别使用 Kolors 与 CosyVoice2。[分镜模型接口](https://docs.siliconflow.cn/docs/userguide/capabilities/text-generation) · [生图接口](https://docs.siliconflow.cn/docs/userguide/capabilities/images) · [语音接口](https://docs.siliconflow.cn/docs/api/audio-speech-post)
+
+```yaml
+dramaai:
+  llm:
+    provider: openai
+    openai:
+      base-url: ${SILICONFLOW_BASE_URL:https://api.siliconflow.cn/v1}
+      api-key: ${SILICONFLOW_API_KEY}
+      model: deepseek-ai/DeepSeek-V3.2
+      read-timeout: 90s
+  media:
+    provider: siliconflow
+    storage-dir: ./data
+    siliconflow:
+      api-key: ${SILICONFLOW_API_KEY}
+    video:
+      ffmpeg-path: ffmpeg
+      ffprobe-path: ffprobe
+      burn-subtitles: true
+      subtitle-font: Microsoft YaHei
+```
+
+镜头产物写入 `projects/{projectId}/shots/{shotId}/v{version}/`，成片写入 `projects/{projectId}/final.mp4`。默认存储目录为 `backend/data`（从后端目录启动），可通过 `DRAMAAI_MEDIA_STORAGE_DIR` 覆盖。接口返回同源 `/media/...` 路径，可直接用于音频、图片和视频播放。切换到真实模式后，生成接口会补齐仍使用 Mock URL 或缺少本地文件的步骤。仅修改画面或运镜时，可继续使用旧版本配音和同目录的 SRT。
+
+镜头输出统一为 720×1280、25 fps、H.264、`yuv420p`、12800 视频时基和 44.1 kHz 双声道 AAC。支持 `zoom_in`、`zoom_out`、`pan_left`。字幕默认烧录，可将 `dramaai.media.video.burn-subtitles` 设为 `false`。拼接清单按视频流时长对齐镜头边界，成片通过 `-c copy` 拼接，再用 ffprobe 读取总时长。
+
 ## PowerShell 验证
 
-用以下配置启动后端，再在另一个 PowerShell 中执行验收脚本。脚本会创建一个测试项目并检查生成响应、项目详情和任务日志。
+在 `backend/` 运行阶段 4 验收。默认用 FFmpeg 合成测试图片和音频，渲染三镜并比较同一批 MP4 的流复制与全量重编码耗时。脚本输出毫秒数和以重编码为基准的加速比。已有项目可在 Java 中把项目 ID 和按镜号排序的镜头视频 URL 传给 `FfmpegShotVideoComposer.benchmarkConcat`，基准输出保存在临时目录。
+
+```powershell
+& $mvn -q -o test
+.\scripts\verify-media.ps1
+# 便携版可用 -FfmpegBin 指向同时包含 ffmpeg.exe 和 ffprobe.exe 的目录
+# 显式执行付费 API 验收，使用已初始化的本地数据库和上述配置
+.\scripts\verify-media.ps1 -UseRealApi
+```
+
+在 `backend/` 下运行阶段 3 验收脚本。脚本使用 JDK 21 和缓存 Maven 打包，在 `target/` 建立独立 MySQL 8.0 数据目录，用临时本机端口验证生成、镜头编辑、锚点失效、单镜续跑和 HTTP 422，并直接读取 `gen_task_log` 核对统计。可以用 `-JavaHome` 和 `-MysqlBin` 指定本机安装目录，或用 `-SkipBuild` 使用已有的可执行 JAR。
+
+```powershell
+& $mvn -q test
+.\scripts\verify-workflow.ps1
+```
+
+验证阶段 2 时，用以下配置启动后端，再在另一个 PowerShell 中执行分镜验收脚本。
 
 ```powershell
 # 启动后端的终端
@@ -112,13 +194,13 @@ Invoke-RestMethod "$api/projects/$projectId/logs" | ConvertTo-Json -Depth 8
 
 | 前端字段或规则 | 后端接口 |
 | --- | --- |
-| `novel_text`、`style_anchor`、`character_anchor` | 同名。画风和角色锚点由 `PromptAnchorBuilder` 在未来调用生图时拼接，数据库存放可编辑的原始 `image_prompt` |
+| `novel_text`、`style_anchor`、`character_anchor` | 同名。画风和角色锚点由 `PromptAnchorBuilder` 在调用生图前拼接，数据库存放可编辑的原始 `image_prompt` |
 | `shot_index`、`narration_text`、`image_prompt`、`camera_motion` | 同名。镜号为从 1 开始的连续正整数。按前端 JavaScript 规则去除首尾空白后，台词长度默认 1–300 个 UTF-16 代码单元，画面描述至少一字符，运镜支持 `zoom_in`、`zoom_out`、`pan_left` |
 | `validateShot` 的 `field`、`message` | 错题本返回 `shot_index`、`field`、`reason`。展示时可将 `reason` 用作消息，按 `shot_index` 归入相应镜头 |
-| `render_version` | 后端的编辑版本 `version`。真实媒体渲染由后续阶段处理 |
+| `render_version` | 后端的编辑版本 `version`，也用于标识 Mock 产物 |
 | `artifacts`、`audio_duration_ms` | 产物字段为 `audio_url`、`image_url`、`video_url`，字幕为 `subtitle_json`，时长字段同名 |
 | `simulated_chapter_words`、`scene_theme` | 前端演示字段 |
-| 日志 `timestamp`、`shot_label`、`duration_ms`、`message` | 分别由 `created_at`、`shot_id`、`cost_ms`、`error_msg` 映射，本分镜阶段复用标记为 `false` |
+| 日志 `timestamp`、`shot_label`、`duration_ms`、`message` | 分别由 `created_at`、`shot_id`、`cost_ms`、`error_msg` 映射。媒体复用由 `is_reused` 标记 |
 | 日志 `step` | `LLM_SPLIT`、`LLM_REPAIR` 映射为 `LLM`，`FFMPEG_SHOT`、`FFMPEG_CONCAT` 映射为 `FFMPEG`，`TTS`、`IMAGE` 同名 |
 
 阶段 1 的项目、分镜与任务步骤枚举继续使用。前端的分镜文案依次为 `PENDING`（待生成）、`VALIDATION_ERROR`（待修复）、`AUDIO_DONE`（配音完成）、`IMAGE_DONE`（画面完成）、`DONE`（已完成）和 `FAILED`（执行失败）。后端预留的 `VIDEO_DONE` 在沿用现有前端徽标时可映射为 `DONE` 展示。

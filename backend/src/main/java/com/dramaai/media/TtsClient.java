@@ -1,10 +1,14 @@
 package com.dramaai.media;
 
-import java.nio.file.Path;
+import java.util.List;
 
 public interface TtsClient {
-    AudioClip synthesize(String narrationText);
+    AudioClip synthesize(ShotMediaContext shot, String narrationText);
 
-    record AudioClip(Path file, long durationMs) {
+    record AudioClip(String assetUrl, long durationMs, String externalTaskId, long costMs,
+                     List<SubtitleBuilder.Cue> subtitles) {
+        public AudioClip(String assetUrl, long durationMs, String externalTaskId, long costMs) {
+            this(assetUrl, durationMs, externalTaskId, costMs, List.of());
+        }
     }
 }

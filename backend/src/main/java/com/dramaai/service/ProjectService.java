@@ -1,22 +1,25 @@
 package com.dramaai.service;
 
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.dramaai.dto.CreateProjectRequest;
 import com.dramaai.dto.ProjectResponse;
 import com.dramaai.dto.ShotResponse;
+import com.dramaai.dto.StepMetrics;
 import com.dramaai.dto.TaskLogResponse;
+import com.dramaai.dto.UpdateAnchorsRequest;
 import com.dramaai.dto.UpdateShotRequest;
 import com.dramaai.entity.GenTaskLog;
 import com.dramaai.entity.StoryProject;
 import com.dramaai.entity.StoryShot;
 import com.dramaai.enums.ProjectStatus;
-import com.dramaai.enums.ShotStatus;
 import com.dramaai.llm.ShotDraftDTO;
 import com.dramaai.llm.ShotValidator;
-import com.dramaai.llm.ValidationError;
+import com.dramaai.llm.StoryboardText;
 import com.dramaai.mapper.GenTaskLogMapper;
 import com.dramaai.mapper.StoryProjectMapper;
 import com.dramaai.mapper.StoryShotMapper;
+import com.dramaai.workflow.DirtyInvalidationPlanner;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -34,6 +37,7 @@ public class ProjectService {
     private final StoryShotMapper shotMapper;
     private final GenTaskLogMapper logMapper;
     private final ShotValidator shotValidator;
+    private final DirtyInvalidationPlanner invalidation;
 
     @Transactional
     public ProjectResponse create(CreateProjectRequest request) {
@@ -50,34 +54,97 @@ public class ProjectService {
     @Transactional(readOnly = true)
     public ProjectResponse get(long projectId) {
         StoryProject project = requireProject(projectId);
-        List<ShotResponse> shots = shotMapper.selectList(Wrappers.<StoryShot>lambdaQuery()
-                        .eq(StoryShot::getProjectId, projectId)
-                        .orderByAsc(StoryShot::getShotIndex))
-                .stream()
-                .map(ShotResponse::from)
-                .toList();
-        return ProjectResponse.from(project, shots);
+        return ProjectResponse.from(project, loadShots(projectId).stream().map(ShotResponse::from).toList());
     }
 
     @Transactional
     public ShotResponse updateShot(long projectId, long shotId, UpdateShotRequest request) {
-        lockProject(projectId);
+        StoryProject project = lockProject(projectId);
         StoryShot shot = requireShot(projectId, shotId);
-        List<ValidationError> errors = shotValidator.validateShot(new ShotDraftDTO(
-                shot.getShotIndex(), request.narrationText(), request.imagePrompt(), request.cameraMotion()));
-        if (!errors.isEmpty()) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, errors.stream().map(ValidationError::reason)
-                    .collect(Collectors.joining("；")));
+        requireTextCapacity(request.narrationText(), "narration_text");
+        requireTextCapacity(request.imagePrompt(), "image_prompt");
+        if (request.cameraMotion() == null || request.cameraMotion().length() > 32) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "camera_motion 须提交且不能超过 32 字符");
         }
-        shotMapper.update(null, Wrappers.<StoryShot>lambdaUpdate()
-                .eq(StoryShot::getId, shotId)
-                .eq(StoryShot::getProjectId, projectId)
-                .set(StoryShot::getNarrationText, request.narrationText())
-                .set(StoryShot::getImagePrompt, request.imagePrompt())
-                .set(StoryShot::getCameraMotion, request.cameraMotion())
-                .set(shot.getStatus() == ShotStatus.VALIDATION_ERROR, StoryShot::getStatus, ShotStatus.PENDING)
-                .setIncrBy(StoryShot::getVersion, 1));
+        var draft = new ShotDraftDTO(shot.getShotIndex(), request.narrationText(), request.imagePrompt(),
+                request.cameraMotion());
+        persistShotEdit(project, shot, draft, shotValidator.validateShot(draft).isEmpty());
         return ShotResponse.from(requireShot(projectId, shotId));
+    }
+
+    @Transactional
+    public ProjectResponse updateAnchors(long projectId, UpdateAnchorsRequest request) {
+        StoryProject project = lockProject(projectId);
+        String style = request.styleAnchor() == null ? project.getStyleAnchor() : StoryboardText.trim(request.styleAnchor());
+        String character = request.characterAnchor() == null ? project.getCharacterAnchor()
+                : StoryboardText.trim(request.characterAnchor());
+        requireTextCapacity(style, "style_anchor");
+        requireTextCapacity(character, "character_anchor");
+        boolean styleChanged = DirtyInvalidationPlanner.changed(project.getStyleAnchor(), style);
+        boolean characterChanged = DirtyInvalidationPlanner.changed(project.getCharacterAnchor(), character);
+        if (styleChanged || characterChanged) {
+            for (StoryShot shot : loadShots(projectId)) {
+                int updated = shotMapper.update(null, invalidate(shot, invalidation.forAnchorEdit(shot))
+                        .setIncrBy(StoryShot::getVersion, 1));
+                requireUpdatedShot(updated);
+            }
+            projectMapper.update(null, clearFinalVideo(project)
+                    .set(styleChanged, StoryProject::getStyleAnchor, style)
+                    .set(characterChanged, StoryProject::getCharacterAnchor, character));
+        }
+        return get(projectId);
+    }
+
+    // Called by edits and repairs while holding the project lock.
+    public void persistShotEdit(StoryProject project, StoryShot shot, ShotDraftDTO draft, boolean valid) {
+        var plan = invalidation.forShotEdit(shot, draft, valid);
+        int updated = shotMapper.update(null, invalidate(shot, plan)
+                .set(StoryShot::getNarrationText, draft.narrationText())
+                .set(StoryShot::getImagePrompt, draft.imagePrompt())
+                .set(StoryShot::getCameraMotion, draft.cameraMotion())
+                .setIncrBy(StoryShot::getVersion, 1));
+        requireUpdatedShot(updated);
+        if (plan.clearVideo() && (project.getFinalVideoUrl() != null || project.getStatus() == ProjectStatus.DONE
+                || project.getTotalDurationMs() != null && project.getTotalDurationMs() != 0)) {
+            projectMapper.update(null, clearFinalVideo(project));
+        }
+    }
+
+    private LambdaUpdateWrapper<StoryShot> invalidate(StoryShot shot, DirtyInvalidationPlanner.Plan plan) {
+        return Wrappers.<StoryShot>lambdaUpdate()
+                .eq(StoryShot::getId, shot.getId())
+                .eq(StoryShot::getProjectId, shot.getProjectId())
+                .eq(StoryShot::getVersion, shot.getVersion())
+                .set(StoryShot::getStatus, plan.status())
+                .set(plan.clearAudio(), StoryShot::getAudioUrl, null)
+                .set(plan.clearAudio(), StoryShot::getAudioDurationMs, null)
+                .set(plan.clearAudio(), StoryShot::getSubtitleJson, null)
+                .set(plan.clearImage(), StoryShot::getImageUrl, null)
+                .set(plan.clearVideo(), StoryShot::getVideoUrl, null);
+    }
+
+    private LambdaUpdateWrapper<StoryProject> clearFinalVideo(StoryProject project) {
+        return Wrappers.<StoryProject>lambdaUpdate().eq(StoryProject::getId, project.getId())
+                .set(StoryProject::getFinalVideoUrl, null)
+                .set(StoryProject::getTotalDurationMs, 0L)
+                .set(project.getStatus() == ProjectStatus.DONE, StoryProject::getStatus, ProjectStatus.STORYBOARDING);
+    }
+
+    private static void requireUpdatedShot(int updated) {
+        if (updated != 1) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "分镜版本已更新，请重新查询");
+        }
+    }
+
+    private static void requireTextCapacity(String value, String field) {
+        if (!ShotValidator.fitsTextColumn(value)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, field + " 须提交且不能超过 TEXT 字段容量");
+        }
+    }
+
+    public List<StoryShot> loadShots(long projectId) {
+        return shotMapper.selectList(Wrappers.<StoryShot>lambdaQuery()
+                .eq(StoryShot::getProjectId, projectId).orderByAsc(StoryShot::getShotIndex));
     }
 
     public StoryShot requireShot(long projectId, long shotId) {
@@ -90,7 +157,7 @@ public class ProjectService {
         return shot;
     }
 
-    // All storyboard mutations take this lock in their surrounding transaction.
+    // All project mutations take this lock in their surrounding transaction.
     public StoryProject lockProject(long projectId) {
         StoryProject project = projectMapper.selectOne(Wrappers.<StoryProject>lambdaQuery()
                 .eq(StoryProject::getId, projectId).last("FOR UPDATE"));
@@ -98,6 +165,12 @@ public class ProjectService {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "项目不存在");
         }
         return project;
+    }
+
+    @Transactional(readOnly = true)
+    public List<StepMetrics> getMetrics(long projectId) {
+        requireProject(projectId);
+        return logMapper.selectMetrics(projectId);
     }
 
     @Transactional(readOnly = true)

@@ -1,7 +1,8 @@
 package com.dramaai.media;
 
-import java.nio.file.Path;
-
 public interface ImageClient {
-    Path generate(String imagePrompt, String styleAnchor, String characterAnchor);
+    ImageAsset generate(ShotMediaContext shot, String anchoredPrompt);
+
+    record ImageAsset(String assetUrl, String externalTaskId, long costMs) {
+    }
 }
