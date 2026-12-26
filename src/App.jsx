@@ -1,6 +1,6 @@
 import React, { useRef, useState } from 'react';
 import { Loader2, RefreshCw } from 'lucide-react';
-import { projects, validationShotIds } from './api/projects';
+import { projects, validationShotIds, waitForGeneration } from './api/projects';
 import TopHeader from './components/TopHeader';
 import StepInputNovel from './components/StepInputNovel';
 import StepConfirmStoryboard from './components/StepConfirmStoryboard';
@@ -24,6 +24,7 @@ export default function App() {
   const [metricsError, setMetricsError] = useState('');
   const [logsError, setLogsError] = useState('');
   const [lastRun, setLastRun] = useState(null);
+  const [progress, setProgress] = useState(null);
   const [error, setError] = useState(null);
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState('');
@@ -52,6 +53,7 @@ export default function App() {
       setAnchorDraft(null);
       setValidation({});
       setLastRun(null);
+      setProgress(null);
       setMetrics([]);
       setLogs([]);
       setMetricsError('');
@@ -189,7 +191,17 @@ export default function App() {
     goTo(3);
     return run(shotId ? '正在续跑镜头' : '正在生成视频', async () => {
       setLastRun(null);
+      setProgress(null);
       const result = shotId ? await projects.retry(id, shotId) : await projects.generate(id);
+      if (result.accepted) {
+        const completed = await waitForGeneration(id, result.task_id, async (snapshot) => {
+          setProgress(snapshot);
+          await refresh(id);
+        });
+        await refresh(id);
+        if (completed.status === 'FAILED') throw new Error(completed.error || '媒体生成失败，请查看账本。');
+        return;
+      }
       setLastRun(result);
       setProject({
         ...project,
@@ -250,7 +262,7 @@ export default function App() {
           disabled={Boolean(busy)} onPrevStep={() => goTo(1)} onGenerate={() => generate()}
         />}
         {step === 3 && <StepPreviewVideo project={project} selectedShot={selectedShot} onSelect={setSelectedId}
-          issues={issues} logs={logs} metrics={metrics} metricsError={metricsError} lastRun={lastRun}
+          issues={issues} logs={logs} metrics={metrics} metricsError={metricsError} lastRun={lastRun} progress={progress}
           disabled={Boolean(busy)} hasDrafts={hasDrafts} onRefresh={refreshCurrent}
           onGenerate={() => generate()} onRetry={generate} onPrevStep={() => goTo(2)}
         />}

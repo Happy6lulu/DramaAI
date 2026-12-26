@@ -1,4 +1,4 @@
-# DramaAI 后端 · 阶段 4
+# DramaAI 后端
 
 后端使用 JDK 21、Spring Boot 3.5.16、MyBatis-Plus 3.5.17、MySQL 8.0、Jackson 和 Lombok。支持分镜拆解、定向修复、硅基流动媒体生成、镜头级重跑和 FFmpeg 流复制拼接。默认使用本地 Mock。
 
@@ -204,3 +204,43 @@ Invoke-RestMethod "$api/projects/$projectId/logs" | ConvertTo-Json -Depth 8
 | 日志 `step` | `LLM_SPLIT`、`LLM_REPAIR` 映射为 `LLM`，`FFMPEG_SHOT`、`FFMPEG_CONCAT` 映射为 `FFMPEG`，`TTS`、`IMAGE` 同名 |
 
 阶段 1 的项目、分镜与任务步骤枚举继续使用。前端的分镜文案依次为 `PENDING`（待生成）、`VALIDATION_ERROR`（待修复）、`AUDIO_DONE`（配音完成）、`IMAGE_DONE`（画面完成）、`DONE`（已完成）和 `FAILED`（执行失败）。后端预留的 `VIDEO_DONE` 在沿用现有前端徽标时可映射为 `DONE` 展示。
+
+## 阶段 6 · Redis 与 RocketMQ
+
+默认 `DRAMAAI_ASYNC_ENABLED=false` 和 `DRAMAAI_REDIS_ENABLED=false`，可离线使用原有同步接口。Redis 开关可单独用于同步媒体缓存和 AI 限流。完整异步联调需要两个开关。
+
+### 启动与验收
+
+1. 在 Docker Desktop 的设置中启用 WSL 2 引擎，使用 Linux 容器。在仓库根目录执行 `docker compose up -d --wait` 和 `docker compose ps`。
+2. 从 `backend/` 用具备建表权限的账号登录 MySQL，`USE dramaai` 后执行 `SOURCE src/main/resources/db/migration_stage6.sql`。脚本可重复执行，只创建 `media_generation_task` 表。已有为 `dramaai.*` 授予的 SELECT、INSERT、UPDATE 权限适用于新表。
+3. 沿用上面的 JDK 21、Maven 和 MySQL 连接设置。在后端目录启动 Mock 验收实例。
+
+   ```powershell
+   $env:DRAMAAI_ASYNC_ENABLED = 'true'
+   $env:DRAMAAI_REDIS_ENABLED = 'true'
+   & $mvn -q -o spring-boot:run '-Dspring-boot.run.arguments=--dramaai.llm.provider=mock --dramaai.llm.mock.fault=none --dramaai.media.provider=mock --dramaai.media.mock.fault-mode=none'
+   ```
+
+4. 在仓库根目录运行 `.\backend\scripts\verify-middleware.ps1`。脚本用两个新项目测试 202 延迟、并发请求合并、Redis 租约阻塞、MQ 出片和重投幂等、跨项目 TTS/生图复用及 SSE。可传 `-BaseUrl`、`-Topic` 或 `-Docker` 调整本机地址、Topic 或 Docker CLI 路径。脚本保留验收项目以便检查账本。
+5. 结束时先停止后端，再在根目录运行 `docker compose down`。Compose 保留 Redis 和 RocketMQ 数据卷。Redis 缓存索引过期后，本地缓存文件仍保留，供已出片项目引用。
+
+Windows 下找不到 Docker CLI 或报 `docker-credential-desktop` 找不到时，将 Docker Desktop 的 `resources\bin` 加入当前 PowerShell 的 PATH。端口冲突可用 `Get-NetTCPConnection -State Listen -LocalPort 6379,9876,10909,10911,10912,8080` 排查。查看 Broker 启动日志用 `docker compose logs rmqbroker`。宿主机收到 Broker 返回的地址应为 `127.0.0.1:10911`，由 `docker/rocketmq/broker.conf` 的 `brokerIP1` 指定。该编排面向宿主机运行的 Spring Boot。
+
+配置使用 Boot 3.5.16 管理的 Redis Starter，以及 RocketMQ Spring Starter 2.3.5 带来的 5.3.2 Java 客户端。应用在异步开关下显式装配客户端，以访问重投次数和原生死信路由。Broker 镜像为 5.5.0。 [Apache RocketMQ Compose 文档](https://rocketmq.apache.org/docs/quickStart/03quickstartWithDockercompose/) · [RocketMQ 客户端配置](https://rocketmq.apache.org/docs/4.x/parameterConfiguration/01local/)
+
+| 设置 | 默认值 |
+| --- | --- |
+| `REDIS_HOST` / `REDIS_PORT` | `127.0.0.1` / `6379` |
+| `ROCKETMQ_NAME_SERVER` | `127.0.0.1:9876` |
+| `DRAMAAI_ASYNC_TOPIC` / `DRAMAAI_ASYNC_CONSUMER_GROUP` | `dramaai-media` / `dramaai-media-worker` |
+| `DRAMAAI_ASYNC_MAX_RETRIES` / `DRAMAAI_ASYNC_RETRY_FIRST_DELAY_LEVEL` | 3 次重试，从 RocketMQ 延时级别 3 开始（默认 10 秒、30 秒、1 分钟） |
+| `dramaai.redis.project-lock-ttl` / `cache-lock-ttl` | 30 秒 / 10 分钟。MySQL 项目行锁持续到当前步骤提交 |
+| `dramaai.redis.cache-ttl` / `cache-wait` | 7 天 / 10 秒 |
+| `dramaai.redis.rate-limit.{llm,image,tts}-qps` / `max-wait` | 各 2 QPS / 5 秒 |
+
+### 进度、重试与重放
+
+- 全片生成与单镜续跑在异步模式下返回 HTTP 202，`data.task_id` 是任务 ID。同项目相同请求在任务运行时合并。异步任务使用提交时的镜头版本，消费时发现版本变化会结束该任务，提交新任务即可按最新版本生成。
+- 使用 `GET /api/projects/{projectId}/progress?taskId={taskId}` 轮询，或调用 `GET /api/projects/{projectId}/progress/stream?taskId={taskId}` 接收 SSE。每条 `progress` 事件包含完整快照，包括任务状态、完成步骤数、百分比和各镜头的 `shot_id`、`step_type`、`status`。流每 10 秒空闲发送心跳，达到终态自动关闭。前端断线后轮询同一个任务。单镜任务完成后，可在项目状态中查看当前是否已满足成片条件。
+- 每条 MQ 消息用 `taskId:stepIndex` 标识任务计划中的唯一镜头、版本和步骤。产物、账本和步骤游标在同一数据库事务内提交。任务首次投递与每个后续步骤通过同一张表恢复发送。已提交步骤的重投会跳过，重复的失败投递也在同一重试次数内跳过调用。真正的外部调用与数据库提交间存在故障窗口，进程在供应商响应落地前终止时，外部调用可能重试。
+- 重试耗尽后，任务标记为 `FAILED`，Broker 将消息路由到 `%DLQ%{consumerGroup}`。用进度快照和 `/logs` 定位失败原因。修复后调用成片生成或单镜续跑接口，创建新任务并复用已提交产物。已终止任务的原始消息适合排查，重发仍会命中幂等记录。MySQL 持续不可用到 Broker 耗尽重试时，需在恢复后根据 DLQ 中的任务 ID 核对任务状态。

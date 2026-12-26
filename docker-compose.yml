@@ -1,0 +1,60 @@
+services:
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  rmqnamesrv:
+    image: apache/rocketmq:5.5.0
+    command: ["sh", "mqnamesrv"]
+    environment:
+      JAVA_OPT_EXT: "-Xms128m -Xmx256m -Xmn64m"
+    ports:
+      - "127.0.0.1:9876:9876"
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo > /dev/tcp/127.0.0.1/9876"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  rmqstore-init:
+    image: apache/rocketmq:5.5.0
+    user: "0:0"
+    entrypoint: ["chown", "3000:3000", "/home/rocketmq/store"]
+    volumes:
+      - rocketmq-data:/home/rocketmq/store
+
+  rmqbroker:
+    image: apache/rocketmq:5.5.0
+    command: ["sh", "mqbroker", "-n", "rmqnamesrv:9876", "-c", "/home/rocketmq/broker.conf"]
+    environment:
+      JAVA_OPT_EXT: "-Xms256m -Xmx512m -Xmn128m -XX:MaxDirectMemorySize=256m"
+    depends_on:
+      rmqnamesrv:
+        condition: service_healthy
+      rmqstore-init:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:10909:10909"
+      - "127.0.0.1:10911:10911"
+      - "127.0.0.1:10912:10912"
+    volumes:
+      - ./docker/rocketmq/broker.conf:/home/rocketmq/broker.conf:ro
+      - rocketmq-data:/home/rocketmq/store
+    healthcheck:
+      test: ["CMD-SHELL", "sh mqadmin clusterList -n rmqnamesrv:9876 | grep -q dramaai-broker"]
+      interval: 10s
+      timeout: 8s
+      retries: 20
+
+volumes:
+  redis-data:
+  rocketmq-data:

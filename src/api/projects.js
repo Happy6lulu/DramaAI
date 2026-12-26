@@ -33,7 +33,7 @@ async function request(path, { method = 'GET', body, timeout = REQUEST_TIMEOUT }
         outcomeUnknown: method !== 'GET' && (response.ok || response.status >= 500),
       });
     }
-    return result.data;
+    return response.status === 202 ? { ...result.data, accepted: true } : result.data;
   } catch (error) {
     if (error instanceof ApiError) throw error;
     const message = controller.signal.aborted
@@ -47,6 +47,61 @@ async function request(path, { method = 'GET', body, timeout = REQUEST_TIMEOUT }
 
 const projectPath = (id) => `${PROJECTS}/${encodeURIComponent(id)}`;
 const shotPath = (id, shotId) => `${projectPath(id)}/shots/${encodeURIComponent(shotId)}`;
+const progressPath = (id, taskId, stream = false) =>
+  `${projectPath(id)}/progress${stream ? '/stream' : ''}?taskId=${encodeURIComponent(taskId)}`;
+
+export async function waitForGeneration(id, taskId, onProgress) {
+  const deadline = Date.now() + VIDEO_TIMEOUT;
+  const terminal = (progress) => ['DONE', 'FAILED'].includes(progress.status);
+  const timeoutError = () => new ApiError('等待生成进度超时，请刷新项目状态。', { outcomeUnknown: true });
+  let updates = Promise.resolve();
+  function report(progress) {
+    updates = updates.then(() => onProgress(progress)).catch(() => {});
+  }
+
+  if (typeof EventSource !== 'undefined') {
+    const completed = await new Promise((resolve) => {
+      const source = new EventSource(progressPath(id, taskId, true));
+      const finish = (progress) => {
+        clearTimeout(timer);
+        source.close();
+        resolve(progress);
+      };
+      const timer = setTimeout(() => finish(null), VIDEO_TIMEOUT);
+      source.onerror = () => finish(null);
+      source.addEventListener('progress', (event) => {
+        let progress;
+        try {
+          progress = JSON.parse(event.data);
+        } catch {
+          finish(null);
+          return;
+        }
+        report(progress);
+        if (terminal(progress)) finish(progress);
+      });
+    });
+    await updates;
+    if (completed) return completed;
+  }
+
+  let failures = 0;
+  while (Date.now() < deadline) {
+    try {
+      const progress = await request(progressPath(id, taskId));
+      failures = 0;
+      report(progress);
+      await updates;
+      if (terminal(progress)) return progress;
+    } catch (error) {
+      if (error.status === 404 || ++failures >= 3) {
+        throw new ApiError(error.message, { outcomeUnknown: true });
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+  }
+  throw timeoutError();
+}
 
 export const projects = {
   create: (body) => request(PROJECTS, { method: 'POST', body }),

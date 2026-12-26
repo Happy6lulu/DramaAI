@@ -14,6 +14,7 @@ import com.dramaai.mapper.GenTaskLogMapper;
 import com.dramaai.mapper.StoryProjectMapper;
 import com.dramaai.mapper.StoryShotMapper;
 import com.dramaai.media.MediaCallException;
+import com.dramaai.media.MediaArtifactCache;
 import com.dramaai.media.MockMediaClient;
 import com.dramaai.media.ShotMediaContext;
 import com.dramaai.service.ProjectService;
@@ -42,6 +43,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -75,6 +77,22 @@ class GenerationWorkflowTest {
             logs.add(call.getArgument(0));
             return 1;
         });
+    }
+
+    @Test
+    void recordsContentCacheHitAsReusedAndSkipsTtsCall() {
+        var media = spy(new MockMediaClient(2, IMAGE, "none"));
+        var workflow = workflow(media);
+        var artifact = new MediaArtifactCache.Artifact("mock://cache/audio.mp3", 1000, "previous", 100, List.of());
+        workflow.setCache((operation, text, generate) -> new MediaArtifactCache.Lookup(artifact, true));
+        StoryShot shot = shots.getFirst();
+        assertNull(workflow.renderAsyncStep(project, shots, shot, TTS));
+        assertEquals(artifact.url(), shot.getAudioUrl());
+        assertEquals(1, logs.size());
+        assertEquals(TTS, logs.getFirst().getStepType());
+        assertTrue(logs.getFirst().getIsReused());
+        assertEquals(0L, logs.getFirst().getCostMs());
+        verify(media, never()).synthesize(any(), any());
     }
 
     @Test

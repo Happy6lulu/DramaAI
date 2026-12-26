@@ -12,12 +12,14 @@ import com.dramaai.enums.ShotStatus;
 import com.dramaai.enums.StepType;
 import com.dramaai.llm.PromptAnchorBuilder;
 import com.dramaai.media.ImageClient;
+import com.dramaai.media.MediaArtifactCache;
+import com.dramaai.media.MediaArtifactCache.Artifact;
+import com.dramaai.media.MediaArtifactCache.Lookup;
 import com.dramaai.media.MediaCallException;
 import com.dramaai.media.ShotMediaContext;
 import com.dramaai.media.ShotVideoComposer;
 import com.dramaai.media.ShotVideoComposer.ConcatResult;
 import com.dramaai.media.ShotVideoComposer.ShotRenderRequest;
-import com.dramaai.media.SubtitleBuilder;
 import com.dramaai.media.TtsClient;
 import com.dramaai.mapper.GenTaskLogMapper;
 import com.dramaai.mapper.StoryProjectMapper;
@@ -25,6 +27,7 @@ import com.dramaai.mapper.StoryShotMapper;
 import com.dramaai.service.ProjectService;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -37,7 +40,7 @@ import java.util.concurrent.TimeUnit;
 @Service
 @RequiredArgsConstructor
 public class GenerationWorkflow {
-    private static final List<StepType> SHOT_STEPS = List.of(StepType.TTS, StepType.IMAGE, StepType.FFMPEG_SHOT);
+    public static final List<StepType> SHOT_STEPS = List.of(StepType.TTS, StepType.IMAGE, StepType.FFMPEG_SHOT);
     private static final String DONE = "DONE";
     private static final String FAILED = "FAILED";
 
@@ -49,6 +52,12 @@ public class GenerationWorkflow {
     private final ImageClient images;
     private final ShotVideoComposer composer;
     private final PromptAnchorBuilder anchors;
+    private MediaArtifactCache cache;
+
+    @Autowired(required = false)
+    void setCache(MediaArtifactCache cache) {
+        this.cache = cache;
+    }
 
     @Transactional
     public GenerationResponse generateVideo(long projectId) {
@@ -88,50 +97,92 @@ public class GenerationWorkflow {
 
     private void generateShot(StoryProject project, StoryShot shot, Run run) {
         for (StepType step : SHOT_STEPS) {
-            if (hasArtifact(shot, step)) {
-                advanceReusedShot(shot);
-                log(run, shot.getId(), step, true, DONE, null, 0, null);
-                continue;
-            }
-
-            long started = System.nanoTime();
-            Artifact artifact;
-            try {
-                artifact = callProvider(project, shot, step);
-            } catch (RuntimeException exception) {
-                var failure = failureOf(exception);
-                updateStatus(shot, ShotStatus.FAILED);
-                run.failedShots.add(new FailedShot(shot.getId().toString(), shot.getShotIndex(), step,
-                        failure.taskId(), failure.message()));
-                log(run, shot.getId(), step, false, FAILED, failure.taskId(), elapsedMs(started), failure.message());
+            if (!generateStep(project, shot, step, run)) {
                 return;
             }
-
-            saveArtifact(shot, step, artifact);
-            run.rendered |= step == StepType.FFMPEG_SHOT;
-            log(run, shot.getId(), step, false, DONE, artifact.taskId(), artifact.costMs(), null);
         }
     }
 
-    private Artifact callProvider(StoryProject project, StoryShot shot, StepType step) {
+    private boolean generateStep(StoryProject project, StoryShot shot, StepType step, Run run) {
+        if (hasArtifact(shot, step)) {
+            advanceReusedShot(shot);
+            log(run, shot.getId(), step, true, DONE, null, 0, null);
+            return true;
+        }
+
+        long started = System.nanoTime();
+        Lookup lookup;
+        try {
+            lookup = callProvider(project, shot, step);
+        } catch (RuntimeException exception) {
+            var failure = failureOf(exception);
+            updateStatus(shot, ShotStatus.FAILED);
+            run.failedShots.add(new FailedShot(shot.getId().toString(), shot.getShotIndex(), step,
+                    failure.taskId(), failure.message()));
+            log(run, shot.getId(), step, false, FAILED, failure.taskId(), elapsedMs(started), failure.message());
+            return false;
+        }
+
+        Artifact artifact = lookup.artifact();
+        saveArtifact(shot, step, artifact);
+        run.rendered |= step == StepType.FFMPEG_SHOT;
+        log(run, shot.getId(), step, lookup.reused(), DONE, lookup.reused() ? null : artifact.taskId(),
+                lookup.reused() ? 0 : artifact.costMs(), null);
+        return true;
+    }
+
+    public String renderAsyncStep(StoryProject project, List<StoryShot> shots, StoryShot target, StepType step) {
+        var run = new Run(project.getId());
+        if (step == StepType.FFMPEG_CONCAT) {
+            if (shots.stream().allMatch(this::hasReadyVideo)) {
+                concat(project, shots, run);
+            } else {
+                markShotsDone(shots);
+                var status = shots.stream().anyMatch(shot -> shot.getStatus() == ShotStatus.FAILED)
+                        ? ProjectStatus.FAILED : ProjectStatus.STORYBOARDING;
+                finish(run, status, null, 0);
+            }
+            return run.concatError;
+        }
+        if (!generateStep(project, target, step, run)) {
+            return run.failedShots.getFirst().errorMsg();
+        }
+        if (run.rendered) {
+            projectMapper.update(null, projectUpdate(project.getId()).set(StoryProject::getFinalVideoUrl, null)
+                    .set(StoryProject::getTotalDurationMs, 0));
+        }
+        return null;
+    }
+
+    public void setAsyncProjectStatus(long projectId, ProjectStatus status) {
+        projectMapper.update(null, projectUpdate(projectId).set(StoryProject::getStatus, status));
+    }
+
+    private Lookup callProvider(StoryProject project, StoryShot shot, StepType step) {
         var context = new ShotMediaContext(project.getId(), shot.getId(), shot.getShotIndex(), shot.getVersion());
         return switch (step) {
-            case TTS -> {
+            case TTS -> cached("tts", shot.getNarrationText(), () -> {
                 var clip = tts.synthesize(context, shot.getNarrationText());
-                yield new Artifact(clip.assetUrl(), clip.durationMs(), clip.externalTaskId(), clip.costMs(), clip.subtitles());
-            }
+                return new Artifact(clip.assetUrl(), clip.durationMs(), clip.externalTaskId(), clip.costMs(), clip.subtitles());
+            });
             case IMAGE -> {
                 String prompt = anchors.build(project.getStyleAnchor(), project.getCharacterAnchor(), shot.getImagePrompt());
-                var image = images.generate(context, prompt);
-                yield new Artifact(image.assetUrl(), 0, image.externalTaskId(), image.costMs(), List.of());
+                yield cached("image", prompt, () -> {
+                    var image = images.generate(context, prompt);
+                    return new Artifact(image.assetUrl(), 0, image.externalTaskId(), image.costMs(), List.of());
+                });
             }
             case FFMPEG_SHOT -> {
                 var result = composer.renderShot(new ShotRenderRequest(context, shot.getAudioUrl(),
                         shot.getAudioDurationMs(), shot.getImageUrl(), shot.getCameraMotion()));
-                yield new Artifact(result.videoUrl(), 0, result.externalTaskId(), result.costMs(), List.of());
+                yield new Lookup(new Artifact(result.videoUrl(), 0, result.externalTaskId(), result.costMs(), List.of()), false);
             }
             default -> throw new IllegalArgumentException("Unexpected shot step " + step);
         };
+    }
+
+    private Lookup cached(String operation, String text, java.util.function.Supplier<Artifact> generate) {
+        return cache == null ? new Lookup(generate.get(), false) : cache.getOrGenerate(operation, text, generate);
     }
 
     private void saveArtifact(StoryShot shot, StepType step, Artifact artifact) {
@@ -208,7 +259,7 @@ public class GenerationWorkflow {
         return finish(run, ProjectStatus.DONE, finalUrl, duration);
     }
 
-    private static void checkPreconditions(List<StoryShot> shots) {
+    public static void checkPreconditions(List<StoryShot> shots) {
         if (shots.isEmpty()) {
             throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, "项目没有分镜");
         }
@@ -295,9 +346,6 @@ public class GenerationWorkflow {
 
     private static long elapsedMs(long started) {
         return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
-    }
-
-    private record Artifact(String url, long durationMs, String taskId, long costMs, List<SubtitleBuilder.Cue> subtitles) {
     }
 
     private record Failure(String taskId, String message) {

@@ -1,9 +1,11 @@
 package com.dramaai.llm;
 
+import com.dramaai.middleware.AiRateLimiter;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
@@ -26,6 +28,12 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
     private final URI endpoint;
     private final LlmProperties.OpenAi settings;
     private final StoryboardProperties storyboard;
+    private AiRateLimiter limiter;
+
+    @Autowired(required = false)
+    void setRateLimiter(AiRateLimiter limiter) {
+        this.limiter = limiter;
+    }
 
     public OpenAiCompatibleLlmClient(RestClient.Builder builder, LlmProperties properties,
                                       StoryboardProperties storyboard, ObjectMapper mapper) {
@@ -73,6 +81,13 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
         // Chat Completions requires each message content to be a string.
         Map<String, Object> system = Map.of("role", "system", "content", instructions);
         Map<String, Object> user = Map.of("role", "user", "content", userContent(input));
+        if (limiter != null) {
+            try {
+                limiter.awaitPermit("llm");
+            } catch (RuntimeException exception) {
+                throw new LlmCallException("LLM 限流服务未授予配额");
+            }
+        }
         try {
             JsonNode response = client.post().uri(endpoint)
                     .headers(headers -> headers.setBearerAuth(settings.apiKey()))

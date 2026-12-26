@@ -1,8 +1,10 @@
 package com.dramaai.media;
 
+import com.dramaai.middleware.AiRateLimiter;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.net.URI;
@@ -24,6 +26,12 @@ class SiliconFlowHttp {
     private final HttpClient client;
     private final Duration timeout;
     private final String baseUrl;
+    private AiRateLimiter limiter;
+
+    @Autowired(required = false)
+    void setRateLimiter(AiRateLimiter limiter) {
+        this.limiter = limiter;
+    }
 
     SiliconFlowHttp(ObjectMapper mapper, MediaProperties properties) {
         this.mapper = mapper;
@@ -64,6 +72,13 @@ class SiliconFlowHttp {
     private Response send(HttpRequest request, String operation, String taskId) {
         String requestId = taskId;
         for (int attempt = 0; ; attempt++) {
+            if (limiter != null && request.method().equals("POST")) {
+                try {
+                    limiter.awaitPermit(operation);
+                } catch (RuntimeException exception) {
+                    throw new MediaCallException("硅基流动 " + operation + " 限流服务未授予配额", taskId);
+                }
+            }
             var pending = client.sendAsync(request, HttpResponse.BodyHandlers.ofByteArray());
             try {
                 var response = pending.get(timeout.toMillis(), TimeUnit.MILLISECONDS);

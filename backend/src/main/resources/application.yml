@@ -2,6 +2,14 @@ server:
   port: ${SERVER_PORT:8080}
 
 spring:
+  autoconfigure:
+    exclude: org.apache.rocketmq.spring.autoconfigure.RocketMQAutoConfiguration
+  data:
+    redis:
+      host: ${REDIS_HOST:127.0.0.1}
+      port: ${REDIS_PORT:6379}
+      connect-timeout: 2s
+      timeout: 2s
   application:
     name: dramaai-backend
   datasource:
@@ -19,6 +27,24 @@ mybatis-plus:
     map-underscore-to-camel-case: true
 
 dramaai:
+  async:
+    enabled: ${DRAMAAI_ASYNC_ENABLED:false}
+    name-server: ${ROCKETMQ_NAME_SERVER:127.0.0.1:9876}
+    topic: ${DRAMAAI_ASYNC_TOPIC:dramaai-media}
+    consumer-group: ${DRAMAAI_ASYNC_CONSUMER_GROUP:dramaai-media-worker}
+    max-retries: ${DRAMAAI_ASYNC_MAX_RETRIES:3}
+    retry-first-delay-level: ${DRAMAAI_ASYNC_RETRY_FIRST_DELAY_LEVEL:3}
+  redis:
+    enabled: ${DRAMAAI_REDIS_ENABLED:false}
+    project-lock-ttl: 30s
+    cache-ttl: 7d
+    cache-lock-ttl: 10m
+    cache-wait: 10s
+    rate-limit:
+      llm-qps: 2
+      image-qps: 2
+      tts-qps: 2
+      max-wait: 5s
   media:
     provider: ${DRAMAAI_MEDIA_PROVIDER:mock}
     storage-dir: ${DRAMAAI_MEDIA_STORAGE_DIR:./data}

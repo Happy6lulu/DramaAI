@@ -61,13 +61,16 @@ function Metrics({ rows, lastRun, error }) {
 }
 
 export default function StepPreviewVideo({
-  project, selectedShot, onSelect, issues, logs, metrics, metricsError, lastRun, disabled,
+  project, selectedShot, onSelect, issues, logs, metrics, metricsError, lastRun, progress, disabled,
   hasDrafts, onRefresh, onGenerate, onRetry, onPrevStep,
 }) {
   const { shots, final_video_url: finalUrl } = project;
   const invalid = shots.some((shot) => issues[shot.id].length);
   const canGenerate = !disabled && !invalid && !hasDrafts && shots.length > 0;
   const failedShots = shots.filter((shot) => shot.status === 'FAILED');
+  const steps = progress?.steps ?? [];
+  const activeStep = steps[progress?.completed_steps];
+  const activeShot = shots.find((shot) => shot.id === activeStep?.shot_id);
   const recentConcat = logs.find((log) => log.step_type === 'FFMPEG_CONCAT');
   const concatError = !finalUrl && (lastRun?.concat_error ||
     (project.status === 'FAILED' && !failedShots.length && recentConcat?.status === 'FAILED' && recentConcat.error_msg));
@@ -99,6 +102,14 @@ export default function StepPreviewVideo({
       </div>
 
       <ErrorNotebookBanner shots={shots} issues={issues} onSelect={onSelect} />
+      {progress && <section className={`${PANEL} space-y-2`} aria-label="生成进度">
+        <div className="flex justify-between gap-2 text-xs text-slate-700">
+          <span>{activeStep ? `${activeShot ? `第 ${activeShot.shot_index} 镜 · ` : ''}${activeStep.step_type} · ${activeStep.status}`
+            : '生成任务已完成'}</span>
+          <span>{progress.completed_steps} / {progress.total_steps} · {progress.percent}%</span>
+        </div>
+        <progress className="w-full accent-indigo-600" value={progress.percent} max={100} aria-label="已完成步骤百分比" />
+      </section>}
       {concatError && <p role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">成片拼接失败 · {concatError}</p>}
       <section className={PANEL}>
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
@@ -122,6 +133,7 @@ export default function StepPreviewVideo({
               className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium ${shot.id === selectedShot?.id
                 ? 'border-indigo-600 bg-indigo-600 text-white' : statusMeta(shot.status).badgeClass}`}>
               第 {shot.shot_index} 镜 · {statusMeta(shot.status).zh}
+              {activeStep?.shot_id === shot.id && ` · ${activeStep.step_type}`}
             </button>
           ))}
         </div>
