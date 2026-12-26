@@ -2,17 +2,20 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 
+const backend = process.env.DRAMAAI_BACKEND_URL || 'http://127.0.0.1:8080';
+
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  optimizeDeps: { entries: ['index.html'] },
   server: {
     port: 5173,
     open: false,
-    // 后续对接 Spring Boot 后端时，可取消以下代理注释：
-    // proxy: {
-    //   '/api': {
-    //     target: 'http://localhost:8080',
-    //     changeOrigin: true,
-    //   },
-    // },
+    // The frontend lives at the repository root alongside the backend.
+    watch: { ignored: ['**/backend/**'] },
+    fs: { deny: ['.env', '.env.*', '*.{crt,pem}', '**/.git/**', '**/backend/**'] },
+    proxy: {
+      '/api': { target: backend, changeOrigin: false },
+      '/media': { target: backend, changeOrigin: false },
+    },
   },
 });

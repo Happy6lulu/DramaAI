@@ -1,49 +1,9 @@
-@import "tailwindcss";
+@import "tailwindcss" source("./");
 
 @layer base {
   body {
     font-family: "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
   }
-}
-
-/* 9:16 预览画布运镜动画 */
-@keyframes cameraZoomIn {
-  0% {
-    transform: scale(1);
-  }
-  100% {
-    transform: scale(1.12);
-  }
-}
-
-@keyframes cameraZoomOut {
-  0% {
-    transform: scale(1.12);
-  }
-  100% {
-    transform: scale(1);
-  }
-}
-
-@keyframes cameraPanLeft {
-  0% {
-    transform: scale(1.1) translateX(4%);
-  }
-  100% {
-    transform: scale(1.1) translateX(-4%);
-  }
-}
-
-.animate-motion-zoom_in {
-  animation: cameraZoomIn 4.5s ease-in-out infinite alternate;
-}
-
-.animate-motion-zoom_out {
-  animation: cameraZoomOut 4.5s ease-in-out infinite alternate;
-}
-
-.animate-motion-pan_left {
-  animation: cameraPanLeft 4.5s ease-in-out infinite alternate;
 }
 
 /* 柔和细滚动条 */

@@ -12,6 +12,8 @@ export default function TopHeader({
   onStepChange,
   errorCount,
   isGenerating,
+  hasShots,
+  hasDrafts,
 }) {
   return (
     <header className="sticky top-0 z-30 h-16 bg-white/90 backdrop-blur-md border-b border-slate-200/80 px-4 sm:px-6">
@@ -19,6 +21,7 @@ export default function TopHeader({
         {/* 左侧极简品牌 */}
         <button
           type="button"
+          disabled={isGenerating}
           onClick={() => onStepChange(1)}
           className="flex items-center gap-2.5 shrink-0 cursor-pointer group"
         >
@@ -44,8 +47,10 @@ export default function TopHeader({
               <React.Fragment key={step.id}>
                 <button
                   type="button"
+                  disabled={isGenerating || (step.id > 1 && !hasShots) || (step.id === 3 && hasDrafts)}
+                  aria-current={isActive ? 'step' : undefined}
                   onClick={() => onStepChange(step.id)}
-                  className={`relative inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-xs sm:text-sm font-medium transition cursor-pointer ${
+                  className={`relative inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-xs sm:text-sm font-medium transition cursor-pointer disabled:opacity-50 ${
                     isActive
                       ? 'bg-indigo-50 text-indigo-700'
                       : 'text-slate-500 hover:text-slate-900 hover:bg-slate-100/80'

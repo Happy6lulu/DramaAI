@@ -5,7 +5,6 @@ import {
   Recycle,
   AlertCircle,
   CheckCircle2,
-  Trash2,
 } from 'lucide-react';
 
 const STEP_BADGE_MAP = {
@@ -15,17 +14,19 @@ const STEP_BADGE_MAP = {
   FFMPEG: 'bg-slate-100 text-slate-700 border-slate-200',
 };
 
-export default function TaskLogDrawer({ logs, onClearLogs }) {
+const isSuccessful = (log) => log.status === 'SUCCESS' || log.status === 'DONE';
+
+export default function TaskLogDrawer({ logs, error }) {
   const [isOpen, setIsOpen] = useState(false);
   const [filter, setFilter] = useState('ALL');
 
   const reusedCount = logs.filter((l) => l.is_reused).length;
-  const errorCount = logs.filter((l) => l.status !== 'SUCCESS').length;
+  const errorCount = logs.filter((log) => !isSuccessful(log)).length;
   const totalMs = logs.reduce((acc, l) => acc + (l.duration_ms || 0), 0);
 
   const filteredLogs = logs.filter((log) => {
     if (filter === 'REUSED') return log.is_reused;
-    if (filter === 'ERROR') return log.status !== 'SUCCESS';
+    if (filter === 'ERROR') return !isSuccessful(log);
     return true;
   });
 
@@ -43,7 +44,7 @@ export default function TaskLogDrawer({ logs, onClearLogs }) {
           <span className="px-1.5 py-0.5 rounded-full bg-slate-100 text-[10px] font-semibold text-slate-600 tabular-nums">
             {logs.length}
           </span>
-          {errorCount > 0 && (
+          {(errorCount > 0 || error) && (
             <span className="w-2 h-2 rounded-full bg-rose-500" />
           )}
         </button>
@@ -92,17 +93,6 @@ export default function TaskLogDrawer({ logs, onClearLogs }) {
             ))}
           </div>
 
-          {logs.length > 0 && (
-            <button
-              type="button"
-              onClick={onClearLogs}
-              title="清空日志"
-              className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition cursor-pointer"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-            </button>
-          )}
-
           <button
             type="button"
             onClick={() => setIsOpen(false)}
@@ -116,6 +106,7 @@ export default function TaskLogDrawer({ logs, onClearLogs }) {
 
       {/* 简洁日志表格 */}
       <div className="max-h-72 overflow-y-auto px-4 py-2">
+        {error && <p role="alert" className="py-2 text-xs text-rose-700">日志刷新失败。{error}</p>}
         {filteredLogs.length === 0 ? (
           <div className="py-8 text-center text-xs text-slate-400">
             当前筛选条件下暂无生成日志
@@ -167,19 +158,19 @@ export default function TaskLogDrawer({ logs, onClearLogs }) {
                   </td>
                   <td className="py-2 pl-2">
                     <div className="flex items-center gap-1.5 min-w-0">
-                      {log.status === 'SUCCESS' ? (
+                      {isSuccessful(log) ? (
                         <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
                       ) : (
                         <AlertCircle className="w-3.5 h-3.5 text-rose-500 shrink-0" />
                       )}
                       <span
                         className={`truncate ${
-                          log.status === 'SUCCESS'
+                          isSuccessful(log)
                             ? 'text-slate-600'
                             : 'text-rose-700 font-medium'
                         }`}
                       >
-                        {log.message}
+                        {log.status}{log.message && ` · ${log.message}`}
                       </span>
                     </div>
                   </td>

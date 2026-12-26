@@ -1,818 +1,261 @@
 import React, { useRef, useState } from 'react';
-import { CheckCircle2, X, Film, Recycle, Clock } from 'lucide-react';
+import { Loader2, RefreshCw } from 'lucide-react';
+import { projects, validationShotIds } from './api/projects';
 import TopHeader from './components/TopHeader';
 import StepInputNovel from './components/StepInputNovel';
 import StepConfirmStoryboard from './components/StepConfirmStoryboard';
 import StepPreviewVideo from './components/StepPreviewVideo';
 import TaskLogDrawer from './components/TaskLogDrawer';
-import {
-  INITIAL_PROJECT,
-  INITIAL_SHOTS,
-  INITIAL_TASK_LOGS,
-  MAX_NARRATION_LENGTH,
-  MOCK_REPAIR_PRESETS,
-  MOCK_VALIDATION_ERROR_PATCH,
-  SHOT_STATUS,
-} from './data/mockData';
-import {
-  estimateAudioDurationMs,
-  formatDurationChinese,
-  formatDurationSec,
-  formatNowTime,
-  generateLongNarrationShots,
-  splitNarrationToSubtitles,
-  validateShot,
-} from './utils/validation';
+import { anchorsOf, shotFields, shotValidation } from './utils/storyboard';
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-let logSeq = 2000;
-function createLogEntry({ shot_label, step, duration_ms, is_reused, status, message }) {
-  logSeq += 1;
-  return {
-    id: `log-${logSeq}`,
-    timestamp: formatNowTime(),
-    shot_label,
-    step,
-    duration_ms,
-    is_reused,
-    status,
-    message,
-  };
-}
+const EMPTY_FORM = { title: '', novel_text: '', style_anchor: '', character_anchor: '' };
 
 export default function App() {
-  const [currentStep, setCurrentStep] = useState(1);
+  const [step, setStep] = useState(1);
+  const [form, setForm] = useState(EMPTY_FORM);
+  const [projectIdInput, setProjectIdInput] = useState('');
+  const [project, setProject] = useState(null);
+  const [selectedId, setSelectedId] = useState(null);
+  const [drafts, setDrafts] = useState({});
+  const [anchorDraft, setAnchorDraft] = useState(null);
+  const [validation, setValidation] = useState({});
+  const [metrics, setMetrics] = useState([]);
+  const [logs, setLogs] = useState([]);
+  const [metricsError, setMetricsError] = useState('');
+  const [logsError, setLogsError] = useState('');
+  const [lastRun, setLastRun] = useState(null);
+  const [error, setError] = useState(null);
+  const [notice, setNotice] = useState('');
+  const [busy, setBusy] = useState('');
+  const active = useRef(false);
+  const shots = project?.shots ?? [];
+  const rejectedIds = validationShotIds(error ?? {});
+  const issues = Object.fromEntries(shots.map((shot) => [
+    shot.id, shotValidation(shot, validation[shot.id], rejectedIds.includes(shot.id)),
+  ]));
+  const errorCount = Object.values(issues).filter((items) => items.length > 0).length;
+  const hasDrafts = Object.keys(drafts).length > 0 || anchorDraft !== null;
+  const selectedShot = shots.find((shot) => shot.id === selectedId) ?? shots[0];
 
-  const [projectTitle, setProjectTitle] = useState(INITIAL_PROJECT.title);
-  const [novelText, setNovelText] = useState(INITIAL_PROJECT.novel_text);
-  const [styleAnchor, setStyleAnchor] = useState(INITIAL_PROJECT.style_anchor);
-  const [characterAnchor, setCharacterAnchor] = useState(
-    INITIAL_PROJECT.character_anchor
-  );
-
-  const [shots, setShots] = useState(INITIAL_SHOTS);
-  const [selectedShotId, setSelectedShotId] = useState(INITIAL_SHOTS[0].id);
-  const [taskLogs, setTaskLogs] = useState(INITIAL_TASK_LOGS);
-  const [isGenerating, setIsGenerating] = useState(false);
-  const [rerenderNotice, setRerenderNotice] = useState(null);
-  const [exportModalInfo, setExportModalInfo] = useState(null);
-
-  const shotCardRefs = useRef({});
-  const narrationLogTimerRef = useRef(null);
-
-  const appendLogs = (entries) => {
-    const list = Array.isArray(entries) ? entries : [entries];
-    setTaskLogs((prev) => [...list, ...prev].slice(0, 60));
-  };
-
-  const goToStep = (step) => {
-    setCurrentStep(step);
+  function goTo(next) {
+    setStep(next);
     window.scrollTo({ top: 0, behavior: 'smooth' });
-  };
+  }
 
-  const totalDurationMs = shots.reduce(
-    (sum, s) => sum + (s.audio_duration_ms || 0),
-    0
-  );
-  const errorCount = shots.filter(
-    (s) => !validateShot(s).isValid || s.status === SHOT_STATUS.VALIDATION_ERROR
-  ).length;
+  function attach(next, newProject = false) {
+    setProject(next);
+    setProjectIdInput(next.id);
+    if (newProject) {
+      setForm({ title: next.title, novel_text: next.novel_text, ...anchorsOf(next) });
+      setSelectedId(null);
+      setDrafts({});
+      setAnchorDraft(null);
+      setValidation({});
+      setLastRun(null);
+      setMetrics([]);
+      setLogs([]);
+      setMetricsError('');
+      setLogsError('');
+    }
+  }
 
-  const handleSelectShot = (shotId, options = { scroll: false }) => {
-    setSelectedShotId(shotId);
-    if (options.scroll && shotCardRefs.current[shotId]) {
-      shotCardRefs.current[shotId].scrollIntoView({
-        behavior: 'smooth',
-        block: 'center',
+  async function refreshStats(id) {
+    const [logResult, metricResult] = await Promise.allSettled([projects.logs(id), projects.metrics(id)]);
+    setLogsError(logResult.status === 'rejected' ? logResult.reason.message : '');
+    setMetricsError(metricResult.status === 'rejected' ? metricResult.reason.message : '');
+    if (logResult.status === 'fulfilled') setLogs(logResult.value);
+    if (metricResult.status === 'fulfilled') setMetrics(metricResult.value);
+  }
+
+  async function refresh(id) {
+    const next = await projects.get(id);
+    attach(next);
+    await refreshStats(id);
+  }
+
+  async function run(label, operation, recoverId = null) {
+    if (active.current) return;
+    active.current = true;
+    setBusy(label);
+    setError(null);
+    setNotice('');
+    try {
+      await operation();
+    } catch (failure) {
+      setError(failure);
+      const id = failure.data?.project_id ?? recoverId?.();
+      if (id && (failure.status === 422 || failure.outcomeUnknown)) {
+        try {
+          await refresh(id);
+        } catch {
+          // Keep the original failure visible and allow a manual refresh.
+        }
+      }
+    } finally {
+      setBusy('');
+      active.current = false;
+    }
+  }
+
+  function loadProject() {
+    return run('正在加载项目', async () => {
+      const next = await projects.get(projectIdInput.trim());
+      attach(next, true);
+      goTo(next.shots.length ? 2 : 1);
+      await refreshStats(next.id);
+    });
+  }
+
+  function splitNovel() {
+    let id = null;
+    return run('正在拆解小说', async () => {
+      const body = Object.fromEntries(Object.entries(form).map(([key, value]) => [key, value.trim()]));
+      let next = project;
+      if (!next || next.title !== body.title || next.novel_text !== body.novel_text) {
+        next = await projects.create(body);
+        attach(next, true);
+      }
+      id = next.id;
+      if (next.style_anchor !== body.style_anchor || next.character_anchor !== body.character_anchor) {
+        next = await projects.updateAnchors(id, anchorsOf(body));
+        attach(next);
+        setAnchorDraft(null);
+      }
+
+      if (next.shots.length) {
+        goTo(2);
+        return;
+      }
+
+      const result = await projects.split(id);
+      attach({ ...next, status: result.project_status, shots: result.shots });
+      setValidation(Object.fromEntries(result.shots.map((shot) => [
+        shot.id, { shot, errors: result.remaining_errors.filter((issue) => issue.shot_index === shot.shot_index) },
+      ])));
+      goTo(2);
+      await refreshStats(id);
+    }, () => id);
+  }
+
+  function updateDraft(shot, field, value) {
+    setDrafts((previous) => {
+      const next = { ...previous };
+      const fields = { ...shotFields(shot), ...next[shot.id], [field]: value };
+      if (Object.keys(fields).some((key) => fields[key] !== shot[key])) next[shot.id] = fields;
+      else delete next[shot.id];
+      return next;
+    });
+  }
+
+  function saveShot(shot, repair = false) {
+    const id = project.id;
+    return run(repair ? '正在修复分镜' : '正在保存分镜', async () => {
+      const result = repair
+        ? await projects.repair(id, shot.id)
+        : { shot: await projects.updateShot(id, shot.id, drafts[shot.id]), remaining_errors: [] };
+      const updated = result.shot;
+      const removed = [
+        ['audio_url', '配音和字幕'], ['image_url', '图片'], ['video_url', '单镜视频'],
+      ].filter(([key]) => shot[key] && !updated[key]).map(([, label]) => label);
+      const invalid = updated.status === 'VALIDATION_ERROR';
+      setProject({
+        ...project,
+        ...(removed.includes('单镜视频') && { final_video_url: null, total_duration_ms: 0 }),
+        shots: shots.map((item) => item.id === shot.id ? updated : item),
       });
-    }
-  };
+      setDrafts(({ [shot.id]: saved, ...rest }) => rest);
+      setValidation((items) => ({ ...items, [shot.id]: { shot: updated, errors: result.remaining_errors } }));
+      setNotice(removed.length
+        ? `第 ${shot.shot_index} 镜的${removed.join('、')}已失效，待重新生成。`
+        : `第 ${shot.shot_index} 镜${repair ? (invalid ? '仍需修复。' : '已修复，等待生成。') : (invalid ? '已保存，仍需修复。' : '已保存。')}`);
+      await refresh(id);
+    }, () => id);
+  }
 
-  // 第 1 步：提炼长小说核心剧情并拆分 6 幕分镜，进入第 2 步
-  const handleGenerateStoryboardAndNext = async () => {
-    setIsGenerating(true);
-    setRerenderNotice(null);
-    await sleep(400);
+  function saveAnchors() {
+    const id = project.id;
+    return run('正在保存项目锚点', async () => {
+      const next = await projects.updateAnchors(id, anchorDraft);
+      const changed = Object.keys(anchorDraft).some((key) => project[key] !== next[key]);
+      attach(next);
+      setForm((previous) => ({ ...previous, ...anchorsOf(next) }));
+      setAnchorDraft(null);
+      setNotice(changed ? '项目锚点已更新。全部镜头的图片和视频待生成。' : '项目锚点已保存。');
+    }, () => id);
+  }
 
-    const nextShots = generateLongNarrationShots(novelText);
-    const nextTotalMs = nextShots.reduce(
-      (sum, s) => sum + (s.audio_duration_ms || 0),
-      0
-    );
-
-    setShots(nextShots);
-    setSelectedShotId(nextShots[0]?.id || null);
-
-    appendLogs(
-      createLogEntry({
-        shot_label: '全局',
-        step: 'LLM',
-        duration_ms: 2080,
-        is_reused: false,
-        status: 'SUCCESS',
-        message: `提炼长篇章节核心剧情，生成 ${nextShots.length} 幕解说分镜（预计总时长 ${formatDurationChinese(
-          nextTotalMs
-        )}）`,
-      })
-    );
-
-    setIsGenerating(false);
-    goToStep(2);
-  };
-
-  // 第 2 步：模拟全量/增量合成成片并进入第 3 步预览
-  const handleGenerateAndPreview = async () => {
-    if (errorCount > 0 || shots.length === 0) return;
-    setIsGenerating(true);
-    setRerenderNotice(null);
-
-    const snapshot = [...shots];
-    let reusedCounter = 0;
-
-    for (const target of snapshot) {
-      if (target.status === SHOT_STATUS.DONE) {
-        reusedCounter += 1;
-        setShots((prev) =>
-          prev.map((s) => (s.id === target.id ? { ...s, is_reused: true } : s))
-        );
-        appendLogs(
-          createLogEntry({
-            shot_label: `Shot #${target.shot_index}`,
-            step: 'FFMPEG',
-            duration_ms: 34,
-            is_reused: true,
-            status: 'SUCCESS',
-            message: `第 ${target.shot_index} 幕内容未变更，直接复用缓存`,
-          })
-        );
-        await sleep(75);
-        continue;
-      }
-
-      const nextDuration = estimateAudioDurationMs(target.narration_text);
-      const subCount = splitNarrationToSubtitles(target.narration_text).length;
-      setShots((prev) =>
-        prev.map((s) =>
-          s.id === target.id
-            ? {
-                ...s,
-                status: SHOT_STATUS.AUDIO_DONE,
-                audio_duration_ms: nextDuration,
-                is_reused: false,
-              }
-            : s
-        )
-      );
-      appendLogs(
-        createLogEntry({
-          shot_label: `Shot #${target.shot_index}`,
-          step: 'TTS',
-          duration_ms: 1320 + target.shot_index * 85,
-          is_reused: false,
-          status: 'SUCCESS',
-          message: `长解说配音完成（${formatDurationSec(
-            nextDuration
-          )}），自动切分 ${subCount} 条短字幕`,
-        })
-      );
-      await sleep(150);
-
-      setShots((prev) =>
-        prev.map((s) =>
-          s.id === target.id ? { ...s, status: SHOT_STATUS.IMAGE_DONE } : s
-        )
-      );
-      appendLogs(
-        createLogEntry({
-          shot_label: `Shot #${target.shot_index}`,
-          step: 'IMAGE',
-          duration_ms: 2650 + target.shot_index * 120,
-          is_reused: false,
-          status: 'SUCCESS',
-          message: `结合画风与主角设定生成第 ${target.shot_index} 幕关键帧`,
-        })
-      );
-      await sleep(170);
-
-      setShots((prev) =>
-        prev.map((s) =>
-          s.id === target.id
-            ? {
-                ...s,
-                status: SHOT_STATUS.DONE,
-                render_version: s.render_version + 1,
-                is_reused: false,
-              }
-            : s
-        )
-      );
-      appendLogs(
-        createLogEntry({
-          shot_label: `Shot #${target.shot_index}`,
-          step: 'FFMPEG',
-          duration_ms: 1180 + target.shot_index * 45,
-          is_reused: false,
-          status: 'SUCCESS',
-          message: `按 ${formatDurationSec(nextDuration)} + 短字幕轨合成单幕视频`,
-        })
-      );
-      await sleep(100);
-    }
-
-    appendLogs(
-      createLogEntry({
-        shot_label: '全局',
-        step: 'FFMPEG',
-        duration_ms: 1090,
-        is_reused: false,
-        status: 'SUCCESS',
-        message: `成片拼接完成（共 ${snapshot.length} 幕，其中复用 ${reusedCounter} 幕）`,
-      })
-    );
-
-    setIsGenerating(false);
-    goToStep(3);
-  };
-
-  // 模拟分镜校验报错（第 2 镜台词超 300 字，第 4 镜画面描述为空）
-  const handleSimulateValidationError = () => {
-    setShots((prev) =>
-      prev.map((shot) => {
-        const patch = MOCK_VALIDATION_ERROR_PATCH[shot.shot_index];
-        if (!patch) {
-          return { ...shot, is_reused: true };
-        }
-        const updated = {
-          ...shot,
-          ...patch,
-          status: SHOT_STATUS.VALIDATION_ERROR,
-          is_reused: false,
-        };
-        if (patch.narration_text !== undefined) {
-          updated.audio_duration_ms = estimateAudioDurationMs(patch.narration_text);
-        }
-        return updated;
-      })
-    );
-
-    const shot2 = shots.find((s) => s.shot_index === 2);
-    if (shot2) setSelectedShotId(shot2.id);
-
-    setRerenderNotice(null);
-    appendLogs([
-      createLogEntry({
-        shot_label: 'Shot #2',
-        step: 'LLM',
-        duration_ms: 21,
-        is_reused: false,
-        status: 'VALIDATION_ERROR',
-        message: `校验失败：台词超过 ${MAX_NARRATION_LENGTH} 字上限（当前 ${MOCK_VALIDATION_ERROR_PATCH[2].narration_text.length} 字），建议拆分成两镜`,
-      }),
-      createLogEntry({
-        shot_label: 'Shot #4',
-        step: 'LLM',
-        duration_ms: 15,
-        is_reused: false,
-        status: 'VALIDATION_ERROR',
-        message: '校验失败：画面描述为空',
-      }),
-    ]);
-  };
-
-  // 错题本：定向修复异常镜头（不影响其余正常镜头）
-  const handleRepairAllErrors = async () => {
-    const invalidShots = shots.filter((s) => !validateShot(s).isValid);
-    if (invalidShots.length === 0) return;
-
-    setIsGenerating(true);
-    await sleep(340);
-
-    const invalidIds = new Set(invalidShots.map((s) => s.id));
-    const validIndexes = shots
-      .filter((s) => !invalidIds.has(s.id))
-      .map((s) => s.shot_index);
-
-    setShots((prev) =>
-      prev.map((shot) => {
-        if (!invalidIds.has(shot.id)) {
-          return { ...shot, is_reused: true };
-        }
-        const preset = MOCK_REPAIR_PRESETS[shot.shot_index];
-        const validation = validateShot(shot);
-        const nextNarration = validation.hasNarrationError
-          ? preset?.narration_text ||
-            shot.narration_text.slice(0, MAX_NARRATION_LENGTH - 10)
-          : shot.narration_text;
-        const nextPrompt = validation.hasPromptError
-          ? preset?.image_prompt ||
-            `结合全局画风与主角设定补全第 ${shot.shot_index} 幕电影级画面构图`
-          : shot.image_prompt;
-
-        return {
-          ...shot,
-          narration_text: nextNarration,
-          image_prompt: nextPrompt,
-          audio_duration_ms: estimateAudioDurationMs(nextNarration),
-          status: SHOT_STATUS.DONE,
-          is_reused: false,
-          render_version: shot.render_version + 1,
-        };
-      })
-    );
-
-    const newLogs = [];
-    invalidShots.forEach((s) => {
-      newLogs.push(
-        createLogEntry({
-          shot_label: `Shot #${s.shot_index}`,
-          step: 'LLM',
-          duration_ms: 820 + s.shot_index * 45,
-          is_reused: false,
-          status: 'SUCCESS',
-          message: '定向修复完成，异常字段已恢复合规',
-        })
-      );
-      newLogs.push(
-        createLogEntry({
-          shot_label: `Shot #${s.shot_index}`,
-          step: 'FFMPEG',
-          duration_ms: 1120,
-          is_reused: false,
-          status: 'SUCCESS',
-          message: `仅重渲染第 ${s.shot_index} 镜`,
-        })
-      );
-    });
-
-    validIndexes.forEach((idx) => {
-      newLogs.push(
-        createLogEntry({
-          shot_label: `Shot #${idx}`,
-          step: 'FFMPEG',
-          duration_ms: 18,
-          is_reused: true,
-          status: 'SUCCESS',
-          message: '未受修复影响，直接复用原有缓存',
-        })
-      );
-    });
-
-    appendLogs(newLogs);
-    setRerenderNotice({
-      text: `仅重渲染第 ${invalidShots
-        .map((s) => s.shot_index)
-        .join('、')} 镜，其余镜头已复用`,
-      detail:
-        validIndexes.length > 0
-          ? `第 ${validIndexes.join('、')} 镜保持原样，未触发重复生成`
-          : undefined,
-    });
-    setIsGenerating(false);
-  };
-
-  // 单镜修复
-  const handleRepairShot = async (shotId) => {
-    const target = shots.find((s) => s.id === shotId);
-    if (!target) return;
-
-    setIsGenerating(true);
-    await sleep(280);
-
-    const preset = MOCK_REPAIR_PRESETS[target.shot_index];
-    const validation = validateShot(target);
-    const nextNarration = validation.hasNarrationError
-      ? preset?.narration_text ||
-        target.narration_text.slice(0, MAX_NARRATION_LENGTH - 10)
-      : target.narration_text;
-    const nextPrompt = validation.hasPromptError
-      ? preset?.image_prompt ||
-        `结合整体画风补全第 ${target.shot_index} 幕动态漫画面描述`
-      : target.image_prompt;
-    const nextDuration = estimateAudioDurationMs(nextNarration);
-
-    setShots((prev) =>
-      prev.map((s) => {
-        if (s.id !== shotId) return { ...s, is_reused: true };
-        return {
-          ...s,
-          narration_text: nextNarration,
-          image_prompt: nextPrompt,
-          audio_duration_ms: nextDuration,
-          status: SHOT_STATUS.DONE,
-          is_reused: false,
-          render_version: s.render_version + 1,
-        };
-      })
-    );
-
-    appendLogs([
-      createLogEntry({
-        shot_label: `Shot #${target.shot_index}`,
-        step: 'LLM',
-        duration_ms: 780,
-        is_reused: false,
-        status: 'SUCCESS',
-        message: `单镜修复完成，预计时长 ${formatDurationSec(nextDuration)}`,
-      }),
-      createLogEntry({
-        shot_label: `Shot #${target.shot_index}`,
-        step: 'FFMPEG',
-        duration_ms: 1080,
-        is_reused: false,
-        status: 'SUCCESS',
-        message: '仅重渲染该镜头，其余镜头已复用',
-      }),
-    ]);
-
-    setRerenderNotice({
-      text: '仅重渲染该镜头，其余镜头已复用',
-      detail: `第 ${target.shot_index} 镜已完成修复并同步至时间轴`,
-    });
-    setIsGenerating(false);
-  };
-
-  // 单镜重做
-  const handleRerunShot = async (shotId) => {
-    const target = shots.find((s) => s.id === shotId);
-    if (!target || !validateShot(target).isValid) return;
-
-    setIsGenerating(true);
-    const nextDuration = estimateAudioDurationMs(target.narration_text);
-    const subCount = splitNarrationToSubtitles(target.narration_text).length;
-
-    setShots((prev) =>
-      prev.map((s) =>
-        s.id === shotId
-          ? {
-              ...s,
-              status: SHOT_STATUS.AUDIO_DONE,
-              audio_duration_ms: nextDuration,
-              is_reused: false,
-            }
-          : { ...s, is_reused: true }
-      )
-    );
-    await sleep(180);
-
-    setShots((prev) =>
-      prev.map((s) =>
-        s.id === shotId ? { ...s, status: SHOT_STATUS.IMAGE_DONE } : s
-      )
-    );
-    await sleep(220);
-
-    setShots((prev) =>
-      prev.map((s) =>
-        s.id === shotId
-          ? {
-              ...s,
-              status: SHOT_STATUS.DONE,
-              render_version: s.render_version + 1,
-              is_reused: false,
-            }
-          : s
-      )
-    );
-
-    appendLogs([
-      createLogEntry({
-        shot_label: `Shot #${target.shot_index}`,
-        step: 'TTS',
-        duration_ms: 1380,
-        is_reused: false,
-        status: 'SUCCESS',
-        message: `重做长解说配音（${formatDurationSec(
-          nextDuration
-        )}），切分 ${subCount} 条短字幕`,
-      }),
-      createLogEntry({
-        shot_label: `Shot #${target.shot_index}`,
-        step: 'IMAGE',
-        duration_ms: 2740,
-        is_reused: false,
-        status: 'SUCCESS',
-        message: '单幕重绘关键帧完成',
-      }),
-      createLogEntry({
-        shot_label: `Shot #${target.shot_index}`,
-        step: 'FFMPEG',
-        duration_ms: 1140,
-        is_reused: false,
-        status: 'SUCCESS',
-        message: '仅重渲染该镜头，其余镜头已复用',
-      }),
-    ]);
-
-    setRerenderNotice({
-      text: '仅重渲染该镜头，其余镜头已复用',
-      detail: `第 ${target.shot_index} 镜已重新生成并对齐时间轴`,
-    });
-    setIsGenerating(false);
-  };
-
-  // 字段实时编辑（修改台词自动重算时长、重新切分短字幕、顺延时间轴）
-  const handleUpdateField = (shotId, field, value) => {
-    const targetShot = shots.find((s) => s.id === shotId);
-    if (!targetShot) return;
-
-    const nextCandidate = { ...targetShot, [field]: value };
-    const nextValidation = validateShot(nextCandidate);
-    const nextDuration =
-      field === 'narration_text'
-        ? estimateAudioDurationMs(value)
-        : targetShot.audio_duration_ms;
-
-    setShots((prev) =>
-      prev.map((shot) => {
-        if (shot.id !== shotId) {
-          return field === 'narration_text' || field === 'camera_motion'
-            ? { ...shot, is_reused: true }
-            : shot;
-        }
-        return {
-          ...shot,
-          [field]: value,
-          audio_duration_ms: nextDuration,
-          status: nextValidation.isValid
-            ? SHOT_STATUS.DONE
-            : SHOT_STATUS.VALIDATION_ERROR,
-          is_reused: false,
-          render_version:
-            (field === 'narration_text' || field === 'camera_motion') &&
-            nextValidation.isValid
-              ? shot.render_version + 1
-              : shot.render_version,
-        };
-      })
-    );
-
-    if (field === 'narration_text' && nextValidation.isValid) {
-      const subCount = splitNarrationToSubtitles(value).length;
-      setRerenderNotice({
-        text: '仅重渲染该镜头，其余镜头已复用',
-        detail: `第 ${targetShot.shot_index} 镜已更新为 ${formatDurationSec(
-          nextDuration
-        )}（自动切分 ${subCount} 条短字幕），后续时间轴已自动顺延`,
+  function generate(shotId) {
+    const id = project.id;
+    goTo(3);
+    return run(shotId ? '正在续跑镜头' : '正在生成视频', async () => {
+      setLastRun(null);
+      const result = shotId ? await projects.retry(id, shotId) : await projects.generate(id);
+      setLastRun(result);
+      setProject({
+        ...project,
+        status: result.project_status,
+        final_video_url: result.final_video_url,
+        total_duration_ms: result.total_duration_ms,
       });
+      await refresh(id);
+    }, () => id);
+  }
 
-      if (narrationLogTimerRef.current) {
-        clearTimeout(narrationLogTimerRef.current);
-      }
-      narrationLogTimerRef.current = setTimeout(() => {
-        appendLogs([
-          createLogEntry({
-            shot_label: `Shot #${targetShot.shot_index}`,
-            step: 'TTS',
-            duration_ms: 1240,
-            is_reused: false,
-            status: 'SUCCESS',
-            message: `台词变更触发局部重配音，新时长 ${formatDurationSec(
-              nextDuration
-            )}，切分 ${subCount} 条短字幕`,
-          }),
-          createLogEntry({
-            shot_label: `Shot #${targetShot.shot_index}`,
-            step: 'FFMPEG',
-            duration_ms: 1020,
-            is_reused: false,
-            status: 'SUCCESS',
-            message: '仅重渲染该镜头，其余镜头已复用',
-          }),
-        ]);
-      }, 650);
-    }
-  };
-
-  // 删除 / 新增 / 重置
-  const handleDeleteShot = (shotId) => {
-    setShots((prev) => {
-      const remaining = prev
-        .filter((s) => s.id !== shotId)
-        .map((s, idx) => ({
-          ...s,
-          shot_index: idx + 1,
-          artifacts: {
-            audio_file: `shot_${idx + 1}_tts.mp3`,
-            image_file: `shot_${idx + 1}_frame.png`,
-            video_file: `shot_${idx + 1}.mp4`,
-          },
-        }));
-      if (selectedShotId === shotId) {
-        setSelectedShotId(remaining[0]?.id || null);
-      }
-      return remaining;
-    });
-  };
-
-  const handleAddShot = () => {
-    const nextIdx = shots.length + 1;
-    const themes = [
-      'rain_tearing',
-      'crowd_gaze',
-      'jade_awakening',
-      'spirit_forge',
-      'secret_realm',
-      'empress_vow',
-    ];
-    const defaultText =
-      '大比落幕之后，青云宗内暗流涌动。林晚没有在赞誉声中停留，而是悄然离开演武场，向着更深处的古遗迹启程。袖中的青色古玉再次发出微弱共鸣，似乎在指引着三百年前女帝陨落之地的真正秘密。一场席卷整个修真界的风暴，才刚刚拉开序幕。';
-    const newShot = {
-      id: `shot-${Date.now()}`,
-      shot_index: nextIdx,
-      status: SHOT_STATUS.PENDING,
-      narration_text: defaultText,
-      image_prompt:
-        '暮色下的山巅古道，林晚负剑远望云海深处的古老遗迹，袖口青玉微亮，9:16 竖屏电影级远景构图',
-      camera_motion: 'zoom_in',
-      audio_duration_ms: estimateAudioDurationMs(defaultText),
-      is_reused: false,
-      render_version: 1,
-      scene_theme: themes[(nextIdx - 1) % themes.length],
-      artifacts: {
-        audio_file: `shot_${nextIdx}_tts.mp3`,
-        image_file: `shot_${nextIdx}_frame.png`,
-        video_file: `shot_${nextIdx}.mp4`,
-      },
-    };
-    setShots((prev) => [...prev, newShot]);
-    setSelectedShotId(newShot.id);
-  };
-
-  const handleResetDemo = () => {
-    setShots(INITIAL_SHOTS);
-    setSelectedShotId(INITIAL_SHOTS[0].id);
-    setRerenderNotice(null);
-    setTaskLogs(INITIAL_TASK_LOGS);
-  };
-
-  // 第 3 步：导出成片
-  const handleExport = () => {
-    if (errorCount > 0 || shots.length === 0) return;
-
-    const reusedShots = shots.filter((s) => s.is_reused).length;
-    appendLogs(
-      createLogEntry({
-        shot_label: '全局',
-        step: 'FFMPEG',
-        duration_ms: 1460,
-        is_reused: false,
-        status: 'SUCCESS',
-        message: `导出成片完成：${projectTitle}（${shots.length} 幕，总时长 ${formatDurationChinese(
-          totalDurationMs
-        )}）`,
-      })
-    );
-
-    setExportModalInfo({
-      filename: `${projectTitle.replace(/[《》：:\s]/g, '_')}_9x16.mp4`,
-      shotCount: shots.length,
-      reusedShots,
-      totalDurationMs,
-    });
-  };
+  const refreshCurrent = () => run('正在刷新项目', () => refresh(project.id));
+  const splitErrors = error?.data?.remaining_errors ?? [];
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
-      {/* 极简顶部导航栏 + 居中 3 步向导进度条 */}
-      <TopHeader
-        currentStep={currentStep}
-        onStepChange={goToStep}
-        errorCount={errorCount}
-        isGenerating={isGenerating}
-      />
-
-      {/* 当前步骤主视图 */}
+      <TopHeader currentStep={step} onStepChange={goTo} errorCount={errorCount}
+        isGenerating={Boolean(busy)} hasShots={shots.length > 0} hasDrafts={hasDrafts} />
       <main className="flex-1 w-full pb-20">
-        {currentStep === 1 && (
-          <StepInputNovel
-            projectTitle={projectTitle}
-            novelText={novelText}
-            styleAnchor={styleAnchor}
-            characterAnchor={characterAnchor}
-            onTitleChange={setProjectTitle}
-            onNovelTextChange={setNovelText}
-            onStyleAnchorChange={setStyleAnchor}
-            onCharacterAnchorChange={setCharacterAnchor}
-            onGenerateAndNext={handleGenerateStoryboardAndNext}
-            isGenerating={isGenerating}
-          />
-        )}
-
-        {currentStep === 2 && (
-          <StepConfirmStoryboard
-            shots={shots}
-            selectedShotId={selectedShotId}
-            isGenerating={isGenerating}
-            onSelectShot={(id) => handleSelectShot(id, { scroll: false })}
-            onUpdateField={handleUpdateField}
-            onRepairShot={handleRepairShot}
-            onRepairAllErrors={handleRepairAllErrors}
-            onRerunShot={handleRerunShot}
-            onDeleteShot={handleDeleteShot}
-            onAddShot={handleAddShot}
-            onResetDemo={handleResetDemo}
-            onSimulateValidationError={handleSimulateValidationError}
-            onPrevStep={() => goToStep(1)}
-            onGenerateAndPreview={handleGenerateAndPreview}
-            shotCardRefs={shotCardRefs}
-          />
-        )}
-
-        {currentStep === 3 && (
-          <StepPreviewVideo
-            projectTitle={projectTitle}
-            shots={shots}
-            selectedShotId={selectedShotId}
-            onSelectShot={(id) => handleSelectShot(id, { scroll: false })}
-            onUpdateField={handleUpdateField}
-            onPrevStep={() => goToStep(2)}
-            onExport={handleExport}
-            rerenderNotice={rerenderNotice}
-            errorCount={errorCount}
-          />
-        )}
-      </main>
-
-      {/* 右下角极简折叠入口「查看生成日志」 */}
-      <TaskLogDrawer logs={taskLogs} onClearLogs={() => setTaskLogs([])} />
-
-      {/* 导出成片成功弹窗 */}
-      {exportModalInfo && (
-        <div
-          className="fixed inset-0 z-50 bg-slate-900/35 backdrop-blur-[2px] flex items-center justify-center p-4"
-          onClick={() => setExportModalInfo(null)}
-        >
-          <div
-            className="bg-white rounded-2xl border border-slate-200 shadow-xl max-w-md w-full p-6 space-y-4"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center">
-                  <CheckCircle2 className="w-5 h-5" />
-                </div>
-                <div>
-                  <h3 className="text-base font-semibold text-slate-900">
-                    成片已准备就绪
-                  </h3>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    Mock 导出完成，详情已同步记录到生成日志
-                  </p>
-                </div>
+        {(busy || error || notice) && (
+          <div className="max-w-3xl mx-auto px-4 pt-4 space-y-2">
+            {busy && <p role="status" className="text-sm text-indigo-700 flex items-center gap-2">
+              <Loader2 className="w-4 h-4 animate-spin" />{busy}…
+            </p>}
+            {error && (
+              <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 break-words">
+                <p>{error.message}</p>
+                {splitErrors.filter((issue) => issue.shot_index == null || !shots.some((shot) => shot.shot_index === issue.shot_index))
+                  .filter((issue) => issue.reason !== error.message)
+                  .map((issue, index) => <p key={index}>{issue.shot_index != null && `第 ${issue.shot_index} 镜 · `}{issue.reason}</p>)}
+                {error.outcomeUnknown && (
+                  <p>{project ? '后端可能仍在处理。请先刷新项目确认结果，再决定是否重试。' : '后端可能已收到请求，请确认项目是否创建成功后再提交。'}</p>
+                )}
+                {project && <button type="button" disabled={Boolean(busy)} onClick={refreshCurrent}
+                  className="mt-2 inline-flex items-center gap-1 font-medium underline disabled:opacity-50">
+                  <RefreshCw className="w-3.5 h-3.5" />刷新项目状态
+                </button>}
               </div>
-              <button
-                type="button"
-                onClick={() => setExportModalInfo(null)}
-                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-4 space-y-2.5 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-slate-500 inline-flex items-center gap-1.5">
-                  <Film className="w-3.5 h-3.5" />
-                  输出文件
-                </span>
-                <span className="font-mono font-medium text-slate-800 truncate max-w-[230px]">
-                  {exportModalInfo.filename}
-                </span>
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-slate-500 inline-flex items-center gap-1.5">
-                  <Clock className="w-3.5 h-3.5" />
-                  成片时长
-                </span>
-                <span className="font-semibold text-slate-800 tabular-nums">
-                  {formatDurationChinese(exportModalInfo.totalDurationMs)}（共{' '}
-                  {exportModalInfo.shotCount} 幕）
-                </span>
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-slate-500 inline-flex items-center gap-1.5">
-                  <Recycle className="w-3.5 h-3.5 text-emerald-600" />
-                  复用命中
-                </span>
-                <span className="font-medium text-emerald-700">
-                  复用 {exportModalInfo.reusedShots} / {exportModalInfo.shotCount} 幕
-                </span>
-              </div>
-            </div>
-
-            <div className="flex justify-end pt-1">
-              <button
-                type="button"
-                onClick={() => setExportModalInfo(null)}
-                className="px-4 py-2 rounded-xl text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 transition cursor-pointer"
-              >
-                完成
-              </button>
-            </div>
+            )}
+            {notice && <p role="status" className="rounded-xl border border-indigo-100 bg-indigo-50 px-4 py-3 text-sm text-indigo-800">{notice}</p>}
           </div>
-        </div>
-      )}
+        )}
+        {step === 1 && <StepInputNovel
+          form={form} onChange={(key, value) => setForm((previous) => ({ ...previous, [key]: value }))}
+          projectId={projectIdInput} onProjectIdChange={setProjectIdInput} onLoad={loadProject}
+          onGenerateAndNext={splitNovel} isGenerating={Boolean(busy)}
+          resume={Boolean(project?.shots.length && project.title === form.title.trim() && project.novel_text === form.novel_text.trim())}
+        />}
+        {step === 2 && <StepConfirmStoryboard project={project} selectedId={selectedShot?.id}
+          onSelect={setSelectedId} issues={issues} drafts={drafts} onEdit={updateDraft}
+          onSave={saveShot} onRepair={(shot) => saveShot(shot, true)}
+          anchors={anchorDraft ?? anchorsOf(project)}
+          onAnchorChange={(field, value) => {
+            const next = { ...anchorsOf(project), ...anchorDraft, [field]: value };
+            setAnchorDraft(Object.keys(next).some((key) => next[key] !== project[key]) ? next : null);
+          }}
+          onSaveAnchors={saveAnchors} hasAnchorDraft={anchorDraft !== null} hasDrafts={hasDrafts}
+          disabled={Boolean(busy)} onPrevStep={() => goTo(1)} onGenerate={() => generate()}
+        />}
+        {step === 3 && <StepPreviewVideo project={project} selectedShot={selectedShot} onSelect={setSelectedId}
+          issues={issues} logs={logs} metrics={metrics} metricsError={metricsError} lastRun={lastRun}
+          disabled={Boolean(busy)} hasDrafts={hasDrafts} onRefresh={refreshCurrent}
+          onGenerate={() => generate()} onRetry={generate} onPrevStep={() => goTo(2)}
+        />}
+      </main>
+      {project && <TaskLogDrawer key={project.id} logs={logs} error={logsError} />}
     </div>
   );
 }
