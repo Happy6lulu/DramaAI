@@ -15,9 +15,11 @@ import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.IOException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 @RestController
 @RequestMapping("/api/projects/{projectId}/progress")
@@ -25,7 +27,8 @@ import java.util.concurrent.TimeUnit;
 class GenerationProgressController {
     private final GenerationTaskStore store;
     private final ScheduledExecutorService streams = Executors.newScheduledThreadPool(2,
-            Thread.ofVirtual().name("generation-progress-", 0).factory());
+            Thread.ofPlatform().daemon().name("generation-progress-", 0).factory());
+    private final ConcurrentHashMap<StreamKey, Snapshot> snapshots = new ConcurrentHashMap<>();
 
     GenerationProgressController(GenerationTaskStore store) {
         this.store = store;
@@ -33,30 +36,42 @@ class GenerationProgressController {
 
     @GetMapping
     Result<GenerationTask.Progress> get(@PathVariable long projectId, @RequestParam String taskId) {
-        return Result.success(find(projectId, taskId).progress());
+        return Result.success(find(new StreamKey(projectId, taskId)));
     }
 
     @GetMapping(path = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     ResponseEntity<SseEmitter> stream(@PathVariable long projectId, @RequestParam String taskId) {
-        find(projectId, taskId);
+        var key = new StreamKey(projectId, taskId);
+        var snapshot = snapshots.compute(key, (ignored, existing) -> {
+            var value = existing == null ? new Snapshot(key, find(key)) : existing;
+            value.subscribers++;
+            return value;
+        });
         SseEmitter emitter = new SseEmitter(120_000L);
-        var connection = new Connection(projectId, taskId, emitter);
+        var connection = new Connection(snapshot, emitter);
         var job = streams.scheduleWithFixedDelay(connection::send, 0, 400, TimeUnit.MILLISECONDS);
-        emitter.onCompletion(() -> job.cancel(false));
-        emitter.onTimeout(() -> {
+        var released = new AtomicBoolean();
+        Runnable release = () -> {
             job.cancel(false);
+            if (released.compareAndSet(false, true)) {
+                snapshots.computeIfPresent(key, (ignored, value) -> --value.subscribers == 0 ? null : value);
+            }
+        };
+        emitter.onCompletion(release);
+        emitter.onTimeout(() -> {
+            release.run();
             emitter.complete();
         });
-        emitter.onError(error -> job.cancel(false));
+        emitter.onError(error -> release.run());
         return ResponseEntity.ok().header("Cache-Control", "no-cache").header("X-Accel-Buffering", "no").body(emitter);
     }
 
-    private GenerationTask find(long projectId, String taskId) {
-        GenerationTask task = store.get(taskId);
-        if (task == null || task.projectId() != projectId) {
+    private GenerationTask.Progress find(StreamKey key) {
+        var progress = store.progress(key.projectId(), key.taskId());
+        if (progress == null) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "生成任务不存在");
         }
-        return task;
+        return progress;
     }
 
     @PreDestroy
@@ -68,17 +83,38 @@ class GenerationProgressController {
         return SseEmitter.event().name("progress").reconnectTime(1500).data(progress, MediaType.APPLICATION_JSON);
     }
 
+    private record StreamKey(long projectId, String taskId) {
+    }
+
+    private final class Snapshot {
+        private final StreamKey key;
+        private GenerationTask.Progress progress;
+        private long sampledAt = System.nanoTime();
+        private int subscribers;
+
+        private Snapshot(StreamKey key, GenerationTask.Progress progress) {
+            this.key = key;
+            this.progress = progress;
+        }
+
+        private synchronized GenerationTask.Progress latest() {
+            if (!progress.terminal() && System.nanoTime() - sampledAt >= TimeUnit.SECONDS.toNanos(1)) {
+                progress = find(key);
+                sampledAt = System.nanoTime();
+            }
+            return progress;
+        }
+    }
+
     private final class Connection {
-        private final long projectId;
-        private final String taskId;
+        private final Snapshot snapshot;
         private final SseEmitter emitter;
         private GenerationTask.Progress previous;
         private long lastSent = System.nanoTime();
         private boolean closed;
 
-        private Connection(long projectId, String taskId, SseEmitter emitter) {
-            this.projectId = projectId;
-            this.taskId = taskId;
+        private Connection(Snapshot snapshot, SseEmitter emitter) {
+            this.snapshot = snapshot;
             this.emitter = emitter;
         }
 
@@ -87,7 +123,7 @@ class GenerationProgressController {
                 return;
             }
             try {
-                var progress = find(projectId, taskId).progress();
+                var progress = snapshot.latest();
                 if (!progress.equals(previous)) {
                     emitter.send(event(progress));
                     previous = progress;

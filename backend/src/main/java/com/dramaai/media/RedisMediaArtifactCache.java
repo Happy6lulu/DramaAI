@@ -29,7 +29,6 @@ public class RedisMediaArtifactCache implements MediaArtifactCache {
     private final MediaStorageService storage;
     private final DistributedLock locks;
     private final Duration ttl;
-    private final Duration lockTtl;
     private final Duration maxWait;
     private final String provider;
     private final int subtitleMaxChars;
@@ -37,7 +36,6 @@ public class RedisMediaArtifactCache implements MediaArtifactCache {
     public RedisMediaArtifactCache(StringRedisTemplate redis, ObjectMapper json, MediaProperties settings,
                                    MediaStorageService storage, DistributedLock locks,
                                    @Value("${dramaai.redis.cache-ttl}") Duration ttl,
-                                   @Value("${dramaai.redis.cache-lock-ttl}") Duration lockTtl,
                                    @Value("${dramaai.redis.cache-wait}") Duration maxWait,
                                    @Value("${dramaai.media.provider:mock}") String provider,
                                    @Value("${dramaai.media.subtitle-max-chars:16}") int subtitleMaxChars) {
@@ -47,7 +45,6 @@ public class RedisMediaArtifactCache implements MediaArtifactCache {
         this.storage = storage;
         this.locks = locks;
         this.ttl = ttl;
-        this.lockTtl = lockTtl;
         this.maxWait = maxWait;
         this.provider = provider;
         this.subtitleMaxChars = subtitleMaxChars;
@@ -68,7 +65,7 @@ public class RedisMediaArtifactCache implements MediaArtifactCache {
             if (hit != null) {
                 return new Lookup(hit, true);
             }
-            var lease = locks.acquire("content:" + hash, lockTtl);
+            var lease = locks.acquire("content:" + hash, Duration.ZERO);
             if (lease.isPresent()) {
                 try (var ignored = lease.get()) {
                     hit = read(key);
@@ -93,7 +90,7 @@ public class RedisMediaArtifactCache implements MediaArtifactCache {
                 throw new IllegalStateException("相同内容正在生成，等待超时");
             }
             try {
-                Thread.sleep(100);
+                Thread.sleep(250);
             } catch (InterruptedException exception) {
                 Thread.currentThread().interrupt();
                 throw new IllegalStateException("内容缓存等待已中断", exception);

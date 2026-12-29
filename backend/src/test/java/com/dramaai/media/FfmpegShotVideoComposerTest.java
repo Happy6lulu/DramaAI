@@ -87,8 +87,14 @@ class FfmpegShotVideoComposerTest {
             var cues = subtitles.build("夜色渐深，长街灯火初亮。", duration);
             storage.save(storage.shotFile(assets, "shot.srt"), subtitles.toSrt(cues).getBytes(StandardCharsets.UTF_8));
 
-            var video = composer.renderShot(new ShotVideoComposer.ShotRenderRequest(render, storage.url(audio),
-                    duration, storage.url(image), motions.get(index)));
+            String audioUrl = storage.url(audio);
+            String imageUrl = storage.url(image);
+            if (index == 0) {
+                audioUrl = storage.preserveCachedArtifact(audioUrl, "a".repeat(64));
+                imageUrl = storage.preserveCachedArtifact(imageUrl, "b".repeat(64));
+            }
+            var video = composer.renderShot(new ShotVideoComposer.ShotRenderRequest(render, audioUrl,
+                    duration, imageUrl, motions.get(index)));
             videos.add(video.videoUrl());
             var result = probe.probe(storage.resolve(video.videoUrl()), video.externalTaskId());
             assertTrue(Math.abs(duration - result.durationMs()) <= 40);

@@ -2,6 +2,8 @@ param(
     [string]$BaseUrl = 'http://127.0.0.1:8080',
     [string]$Topic = 'dramaai-media',
     [string]$Docker = 'docker',
+    [string]$FaultBaseUrl,
+    [string]$FaultConsumerGroup,
     [int]$TimeoutSeconds = 90
 )
 
@@ -30,10 +32,10 @@ function Invoke-Compose([string[]]$Arguments) {
     return $output
 }
 
-function New-Project {
+function New-Project([string]$NovelText = "The same test narration $marker.") {
     $item = Invoke-Api 'projects' POST @{
         title = "Middleware $marker"
-        novel_text = "The same test narration $marker."
+        novel_text = $NovelText
         style_anchor = "Mock storyboard $marker"
         character_anchor = 'A traveler'
     }
@@ -76,16 +78,23 @@ $handler.UseProxy = $false
 $client = [System.Net.Http.HttpClient]::new($handler)
 $client.Timeout = [TimeSpan]::FromSeconds(8)
 $marker = [Guid]::NewGuid().ToString('N')
-$firstId = New-Project
+$reuseNovel = "The same test narration $marker.`nA second strand of narration begins $marker."
+$firstId = New-Project $reuseNovel
 $firstPath = "projects/$firstId"
-$lockKey = "dramaai:lock:project:$firstId"
-$lockOwner = "verify-$marker"
+$firstShots = (Invoke-Api $firstPath).shots
+Assert-Check ($firstShots.Count -eq 2) 'Expected two shots for the parallel lock test'
+$firstShot = $firstShots[0].id
+$lockKey = "dramaai:lock:shot:$firstShot"
+$lockOwner = "verify-${marker}:1"
+# RLock stores an owner field and reentrancy count in a Redis hash.
+$hold = "if redis.call('EXISTS',KEYS[1])==0 then redis.call('HSET',KEYS[1],ARGV[1],1) return redis.call('PEXPIRE',KEYS[1],50000) end return 0"
+$unlock = "if redis.call('HEXISTS',KEYS[1],ARGV[1])==1 then return redis.call('DEL',KEYS[1]) end return 0"
 $eventFile = Join-Path ([IO.Path]::GetTempPath()) "dramaai-sse-$marker.txt"
 $listener = $null
 $held = $false
 try {
-    $created = Invoke-Compose @('exec', '-T', 'redis', 'redis-cli', 'SET', $lockKey, $lockOwner, 'NX', 'PX', '50000')
-    Assert-Check (($created -join '').Trim() -eq 'OK') 'Could not acquire test lease'
+    $created = Invoke-Compose @('exec', '-T', 'redis', 'redis-cli', 'EVAL', $hold, '1', $lockKey, $lockOwner)
+    Assert-Check (($created -join '').Trim() -eq '1') 'Could not acquire test lease'
     $held = $true
 
     $watch = [Diagnostics.Stopwatch]::StartNew()
@@ -102,8 +111,13 @@ try {
         '--silent', '--fail', '--no-buffer', '--noproxy', '*', '--max-time', "$TimeoutSeconds", $url
     ) -RedirectStandardOutput $eventFile
     $blocked = Wait-State $firstId $task 'RETRYING' 40
-    Assert-Check ($blocked.completed_steps -eq 0) 'A step ran while the project lease was held'
-    $unlock = "if redis.call('GET',KEYS[1])==ARGV[1] then return redis.call('DEL',KEYS[1]) end return 0"
+    Assert-Check (@($blocked.steps[0..2] | Where-Object status -eq 'DONE').Count -eq 0) 'A locked shot step ran'
+    for ($poll = 0; $poll -lt 20 -and $blocked.steps[5].status -ne 'DONE'; $poll++) {
+        Start-Sleep -Milliseconds 200
+        $blocked = Invoke-Api "$firstPath/progress?taskId=$task"
+    }
+    Assert-Check ($blocked.steps[5].status -eq 'DONE') 'Unlocked shot did not finish independently'
+    Assert-Check ($blocked.steps[6].status -eq 'PENDING') 'Concat started while a shot was locked'
     $null = Invoke-Compose @('exec', '-T', 'redis', 'redis-cli', 'EVAL', $unlock, '1', $lockKey, $lockOwner)
     $held = $false
 
@@ -117,11 +131,12 @@ try {
         $events -match '"percent"\s*:\s*100') 'SSE progress snapshot missing'
 
     $priorLogs = @(Invoke-Api "$firstPath/logs")
+    Assert-Check (@($priorLogs | Where-Object step_type -eq 'FFMPEG_CONCAT').Count -eq 1) 'Expected one concat'
     $duplicate = Invoke-Compose @('exec', '-T', 'rmqbroker', 'sh', 'mqadmin', 'sendMessage',
         '-n', 'rmqnamesrv:9876', '-t', $Topic, '-k', "$($task):0", '-p', "$($task):0")
     Assert-Check (($duplicate -join ' ') -match 'SEND_OK') 'Broker did not acknowledge the duplicate test message'
 
-    $secondId = New-Project
+    $secondId = New-Project $reuseNovel
     $secondPath = "projects/$secondId"
     $secondTask = Read-202 ($client.PostAsync("$api/$secondPath/video/generate", $null).GetAwaiter().GetResult())
     $null = Wait-State $secondId $secondTask 'DONE' $TimeoutSeconds
@@ -130,16 +145,17 @@ try {
     foreach ($step in 'TTS', 'IMAGE') {
         $firstRows = @($priorLogs | Where-Object { $_.step_type -eq $step })
         $row = $metrics | Where-Object { $_.step_type -eq $step }
-        Assert-Check ($firstRows.Count -eq 1 -and -not $firstRows[0].is_reused) "First project did not execute $step once"
-        Assert-Check ($row.reused_count -eq 1 -and $row.executed_count -eq 0) "Expected one content hash hit for $step"
+        Assert-Check ($firstRows.Count -eq 2 -and @($firstRows | Where-Object is_reused).Count -eq 0) "First project did not execute $step per shot"
+        Assert-Check ($row.reused_count -eq 2 -and $row.executed_count -eq 0) "Expected two content hash hits for $step"
     }
-    Assert-Check ($project.shots[0].audio_url -eq $secondProject.shots[0].audio_url -and
-        $project.shots[0].image_url -eq $secondProject.shots[0].image_url) 'Reused artifacts do not match'
+    for ($index = 0; $index -lt $project.shots.Count; $index++) {
+        Assert-Check ($project.shots[$index].audio_url -eq $secondProject.shots[$index].audio_url -and
+            $project.shots[$index].image_url -eq $secondProject.shots[$index].image_url) 'Reused artifacts do not match'
+    }
     Assert-Check (@(Invoke-Api "$firstPath/logs").Count -eq $priorLogs.Count) 'Duplicate MQ delivery changed the ledger'
-    Write-Host "PASS: HTTP 202 ($($watch.ElapsedMilliseconds) ms), lock contention, MQ output, duplicate delivery, TTS/image reuse and SSE"
+    Write-Host "PASS: HTTP 202 ($($watch.ElapsedMilliseconds) ms), independent shot locks, MQ output, one concat, duplicate delivery, TTS/image reuse and SSE"
 } finally {
     if ($held) {
-        $unlock = "if redis.call('GET',KEYS[1])==ARGV[1] then return redis.call('DEL',KEYS[1]) end return 0"
         $null = Invoke-Compose @('exec', '-T', 'redis', 'redis-cli', 'EVAL', $unlock, '1', $lockKey, $lockOwner)
     }
     if ($listener) {
@@ -148,4 +164,39 @@ try {
     }
     if (Test-Path -LiteralPath $eventFile) { Remove-Item -LiteralPath $eventFile }
     $client.Dispose()
+}
+
+if ($FaultBaseUrl) {
+    Assert-Check ([bool]$FaultConsumerGroup) 'Pass the consumer group of the fault-injected Mock instance.'
+    $api = $FaultBaseUrl.TrimEnd('/') + '/api'
+    $faultHealth = Invoke-Api 'health'
+    Assert-Check ($faultHealth.llm_provider -eq 'mock' -and $faultHealth.media_provider -eq 'mock' -and
+        $faultHealth.async_enabled -eq 'true' -and $faultHealth.redis_enabled -eq 'true') 'Enable Mock and middleware on the fault instance.'
+    $marker = [Guid]::NewGuid().ToString('N')
+    $faultId = New-Project "The traveler arrives $marker.`nThe crowd falls silent.`nThe traveler sets out again."
+    $faultPath = "projects/$faultId"
+    $faultProject = Invoke-Api $faultPath
+    Assert-Check ($faultProject.shots.Count -eq 3) 'Expected three shots for the fault scenario'
+    $response = Invoke-WebRequest "$api/$faultPath/video/generate" -Method Post
+    Assert-Check ($response.StatusCode -eq 202) 'Fault scenario did not return HTTP 202'
+    $faultTask = ($response.Content | ConvertFrom-Json).data.task_id
+    $failed = Wait-State $faultId $faultTask 'FAILED' $TimeoutSeconds
+    Assert-Check ($failed.completed_steps -eq 7 -and $failed.steps[4].status -eq 'FAILED' -and
+        $failed.steps[9].status -eq 'SKIPPED') 'Failed shot progress or concat barrier is incorrect'
+    $faultProject = Invoke-Api $faultPath
+    Assert-Check ($faultProject.shots[0].status -eq 'DONE' -and $faultProject.shots[2].status -eq 'DONE' -and
+        $faultProject.shots[1].audio_url -like 'mock://*' -and !$faultProject.final_video_url) 'Failure lost reusable output'
+    $dlq = "%DLQ%$FaultConsumerGroup"
+    $key = "$($faultTask):3"
+    $found = $false
+    for ($attempt = 0; $attempt -lt 10 -and !$found; $attempt++) {
+        $result = Invoke-Compose @('exec', '-T', 'rmqbroker', 'sh', 'mqadmin', 'queryMsgByKey',
+            '-n', 'rmqnamesrv:9876', '-t', $dlq, '-k', $key)
+        $found = ($result -join "`n") -match '(?m)^\s*[a-fA-F0-9]{16,}\s+'
+        if (!$found) { Start-Sleep -Milliseconds 500 }
+    }
+    Assert-Check $found 'Broker did not return the exhausted message from the DLQ'
+
+    Write-Host 'PASS: isolated shot failure, retained artifacts and native DLQ'
+    $faultProject
 }

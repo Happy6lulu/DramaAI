@@ -36,7 +36,7 @@ class AsyncGenerationTest {
     private final DistributedLock locks = mock(DistributedLock.class);
     private final AsyncGeneration async = new AsyncGeneration(store, projects, workflow,
             new StaticListableBeanFactory(Map.of("lock", locks)).getBeanProvider(DistributedLock.class),
-            Duration.ofSeconds(30), 2);
+            2);
     private final StoryProject project = new StoryProject();
     private final StoryShot shot = new StoryShot();
     private final TaskMessage message = new TaskMessage(ID, 0);
@@ -51,7 +51,7 @@ class AsyncGenerationTest {
         shot.setStatus(ShotStatus.PENDING);
         when(projects.lockProject(19)).thenReturn(project);
         when(projects.loadShots(19)).thenReturn(List.of(shot));
-        when(locks.acquire("project:19", Duration.ofSeconds(30))).thenReturn(Optional.of(() -> {}));
+        when(locks.acquire("project:19", Duration.ZERO)).thenReturn(Optional.of(() -> {}));
     }
 
     @Test
@@ -104,7 +104,7 @@ class AsyncGenerationTest {
     void contendedLeaseAndChangedVersionPreventProviderCalls() {
         var queued = task(0, "QUEUED", 0);
         when(store.get(ID)).thenReturn(queued);
-        when(locks.acquire("project:19", Duration.ofSeconds(30))).thenReturn(Optional.empty());
+        when(locks.acquire("project:19", Duration.ZERO)).thenReturn(Optional.empty());
         assertEquals(AsyncGeneration.Delivery.RETRY, async.consume(message, 0));
         shot.setVersion(2);
         assertEquals(AsyncGeneration.Delivery.ACK, async.consume(message, 1));

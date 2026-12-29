@@ -7,6 +7,8 @@ import com.dramaai.enums.StepType;
 import com.dramaai.middleware.DistributedLock;
 import com.dramaai.service.ProjectService;
 import com.dramaai.workflow.GenerationWorkflow;
+import com.dramaai.workflow.GenerationWorkflow.PreparedStep;
+import jakarta.annotation.PreDestroy;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -20,7 +22,9 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.Executors;
 
 @Service
 @ConditionalOnProperty(name = "dramaai.async.enabled", havingValue = "true")
@@ -36,12 +40,11 @@ public class AsyncGeneration {
     private final ProjectService projects;
     private final GenerationWorkflow workflow;
     private final ObjectProvider<DistributedLock> locks;
-    private final Duration projectTtl;
     private final int maxRetries;
+    private final java.util.concurrent.ExecutorService io = Executors.newVirtualThreadPerTaskExecutor();
 
     AsyncGeneration(GenerationTaskStore store, ProjectService projects, GenerationWorkflow workflow,
                     ObjectProvider<DistributedLock> locks,
-                    @Value("${dramaai.redis.project-lock-ttl}") Duration projectTtl,
                     @Value("${dramaai.async.max-retries}") int maxRetries) {
         if (maxRetries < 0) {
             throw new IllegalArgumentException("max-retries cannot be negative");
@@ -50,7 +53,6 @@ public class AsyncGeneration {
         this.projects = projects;
         this.workflow = workflow;
         this.locks = locks;
-        this.projectTtl = projectTtl;
         this.maxRetries = maxRetries;
     }
 
@@ -79,7 +81,7 @@ public class AsyncGeneration {
         }
         steps.add(new GenerationTask.Step(null, StepType.FFMPEG_CONCAT));
         var task = new GenerationTask(UUID.randomUUID().toString(), projectId, targetShot,
-                new GenerationTask.Plan(versions(shots), steps), 0, "QUEUED", 0, null);
+                new GenerationTask.Plan(versions(shots), steps, true), 0, "QUEUED", 0, null);
         store.insert(task);
         workflow.setAsyncProjectStatus(projectId, ProjectStatus.GENERATING);
         return new Accepted(task.id());
@@ -95,6 +97,9 @@ public class AsyncGeneration {
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public Delivery consume(TaskMessage message, int attempt) {
         GenerationTask task = store.get(message.taskId());
+        if (task != null && task.plan().parallel()) {
+            return consumeParallel(task, message, attempt, false);
+        }
         if (task == null || !task.accepts(message.index())) {
             return completedDelivery(task, message, attempt);
         }
@@ -121,7 +126,7 @@ public class AsyncGeneration {
             return render(task, project, shots, target, step, attempt);
         }
         // The project lease covers every shot and the shared final output. MySQL also fences edits.
-        var lease = lock.acquire("project:" + task.projectId(), projectTtl);
+        var lease = lock.acquire("project:" + task.projectId(), Duration.ZERO);
         if (lease.isEmpty()) {
             return failure(task, "项目渲染锁已被占用", attempt);
         }
@@ -143,6 +148,9 @@ public class AsyncGeneration {
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public Delivery infrastructureFailure(TaskMessage message, int attempt) {
         GenerationTask task = store.get(message.taskId());
+        if (task != null && task.plan().parallel()) {
+            return consumeParallel(task, message, attempt, true);
+        }
         if (task == null || !task.accepts(message.index())) {
             return completedDelivery(task, message, attempt);
         }
@@ -152,6 +160,132 @@ public class AsyncGeneration {
             return completedDelivery(task, message, attempt);
         }
         return task.retryCount() > attempt ? Delivery.RETRY : failure(task, "中间件或存储暂时不可用", attempt);
+    }
+
+    private Delivery consumeParallel(GenerationTask task, TaskMessage message, int attempt, boolean infrastructure) {
+        GenerationWork work = store.lockWork(message);
+        if (work == null || work.messageIndex() != message.index() || "PENDING".equals(work.status())) {
+            return Delivery.ACK;
+        }
+        if (work.terminal()) {
+            return "FAILED".equals(work.status()) && work.retryCount() > maxRetries && attempt >= maxRetries
+                    ? Delivery.DEAD_LETTER : Delivery.ACK;
+        }
+        if (store.get(task.id()).terminal()) {
+            return Delivery.ACK;
+        }
+        if (work.retryCount() > attempt) {
+            return Delivery.RETRY;
+        }
+
+        boolean concat = work.index() == task.concatIndex();
+        if (infrastructure) {
+            return checkpoint(task, work, attempt, List.of(), "中间件或存储暂时不可用");
+        }
+        Long shotId = task.plan().steps().get(work.index()).shotId();
+        var key = concat ? "project:" + task.projectId() : "shot:" + shotId;
+        DistributedLock lock = locks.getIfAvailable();
+        Optional<DistributedLock.Lease> lease = lock == null ? Optional.of(() -> {}) : lock.acquire(key, Duration.ZERO);
+        if (lease.isEmpty()) {
+            return checkpoint(task, work, attempt, List.of(), concat ? "项目渲染锁已被占用" : "分镜渲染锁已被占用");
+        }
+        try (var ignored = lease.get()) {
+            if (concat) {
+                return checkpoint(task, work, attempt, List.of(), null);
+            }
+            List<StoryShot> shots = projects.loadShots(task.projectId());
+            if (!task.plan().versions().equals(versions(shots))) {
+                return checkpoint(task, work, attempt, List.of(), null);
+            }
+            var project = projects.requireProject(task.projectId());
+            var shot = findShot(shots, shotId);
+            var results = work.messageIndex() == work.index()
+                    ? workflow.prepareAsyncAssets(project, shot, List.of(StepType.TTS, StepType.IMAGE).stream()
+                            .filter(step -> (work.completedMask() & GenerationWork.bit(step)) == 0).toList(), io)
+                    : List.of(workflow.prepareAsyncStep(project, shot, StepType.FFMPEG_SHOT));
+            return checkpoint(task, work, attempt, results, null);
+        }
+    }
+
+    private Delivery checkpoint(GenerationTask task, GenerationWork work, int attempt, List<PreparedStep> results,
+                                String error) {
+        // The work row fences duplicate deliveries even if the Redis lease expires. Hold the project row only
+        // for version validation and the commit of shot state, or while producing the shared concat output.
+        var project = projects.lockProject(task.projectId());
+        if (store.get(task.id()).terminal()) {
+            return Delivery.ACK;
+        }
+        boolean concat = work.index() == task.concatIndex();
+        if (!task.plan().versions().equals(versions(projects.loadShotVersions(task.projectId())))) {
+            store.summarize(task, store.work(task.id()), "FAILED", "分镜版本已更新，请提交新的生成任务");
+            workflow.setAsyncProjectStatus(task.projectId(), ProjectStatus.STORYBOARDING);
+            return Delivery.ACK;
+        }
+
+        int completed = work.completedMask();
+        int failed = 0;
+        if (error != null) {
+            failed = work.remainingMask(concat);
+        } else if (concat) {
+            error = workflow.renderAsyncStep(project, projects.loadShots(task.projectId()), null, StepType.FFMPEG_CONCAT);
+            completed = error == null ? 1 : 0;
+            failed = error == null ? 0 : 1;
+        } else {
+            var shot = projects.requireShot(task.projectId(), task.plan().steps().get(work.index()).shotId());
+            workflow.saveAsyncSteps(shot, results);
+            for (var result : results) {
+                if (result.error() == null) {
+                    completed |= GenerationWork.bit(result.step());
+                } else {
+                    failed |= GenerationWork.bit(result.step());
+                    if (error == null) {
+                        error = result.error();
+                    }
+                }
+            }
+        }
+
+        boolean exhausted = error != null && attempt >= maxRetries;
+        boolean queueVideo = error == null && !concat && completed == GenerationWork.ASSETS_MASK;
+        String status = error != null ? exhausted ? "FAILED" : "RETRYING" : queueVideo ? "QUEUED" : "DONE";
+        store.updateWork(task.id(), new GenerationWork(work.index(), work.messageIndex() + (queueVideo ? 2 : 0),
+                completed, failed, status, error == null ? 0 : attempt + 1, error), queueVideo);
+        aggregate(task);
+        return exhausted ? Delivery.DEAD_LETTER : error == null ? Delivery.ACK : Delivery.RETRY;
+    }
+
+    private void aggregate(GenerationTask task) {
+        List<GenerationWork> work = store.work(task.id());
+        var concat = work.getLast();
+        var shots = work.subList(0, work.size() - 1);
+        var terminalError = work.stream().filter(item -> "FAILED".equals(item.status())).findFirst();
+        var retry = work.stream().filter(item -> "RETRYING".equals(item.status())).findFirst();
+        if (concat.terminal()) {
+            if ("FAILED".equals(concat.status())) {
+                workflow.setAsyncProjectStatus(task.projectId(), ProjectStatus.FAILED);
+            }
+            store.summarize(task, work, concat.status(), concat.error());
+        } else if (shots.stream().allMatch(GenerationWork::terminal)) {
+            if (terminalError.isPresent()) {
+                workflow.finishFailedAsync(task.projectId(), projects.loadShots(task.projectId()));
+                store.summarize(task, work, "FAILED", terminalError.get().error());
+            } else {
+                store.queueConcat(task);
+                store.summarize(task, work, "RUNNING", null);
+            }
+        } else {
+            store.summarize(task, work, retry.isPresent() ? "RETRYING" : "RUNNING",
+                    retry.or(() -> terminalError).map(GenerationWork::error).orElse(null));
+        }
+    }
+
+    private static StoryShot findShot(List<StoryShot> shots, long shotId) {
+        return shots.stream().filter(shot -> shot.getId() == shotId).findFirst().orElseThrow();
+    }
+
+    @PreDestroy
+    void close() {
+        io.shutdownNow();
     }
 
     private Delivery failure(GenerationTask task, String error, int attempt) {

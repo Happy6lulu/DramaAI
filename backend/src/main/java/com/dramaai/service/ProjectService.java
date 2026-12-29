@@ -147,6 +147,11 @@ public class ProjectService {
                 .eq(StoryShot::getProjectId, projectId).orderByAsc(StoryShot::getShotIndex));
     }
 
+    public List<StoryShot> loadShotVersions(long projectId) {
+        return shotMapper.selectList(Wrappers.<StoryShot>lambdaQuery().select(StoryShot::getId, StoryShot::getVersion)
+                .eq(StoryShot::getProjectId, projectId).orderByAsc(StoryShot::getShotIndex));
+    }
+
     public StoryShot requireShot(long projectId, long shotId) {
         StoryShot shot = shotMapper.selectOne(Wrappers.<StoryShot>lambdaQuery()
                 .eq(StoryShot::getId, shotId)
@@ -193,7 +198,7 @@ public class ProjectService {
                 .toList();
     }
 
-    private StoryProject requireProject(long projectId) {
+    public StoryProject requireProject(long projectId) {
         StoryProject project = projectMapper.selectById(projectId);
         if (project == null) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "项目不存在");

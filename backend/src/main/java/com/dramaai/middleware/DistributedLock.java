@@ -4,7 +4,11 @@ import java.time.Duration;
 import java.util.Optional;
 
 public interface DistributedLock {
-    Optional<Lease> acquire(String key, Duration ttl);
+    /**
+     * Attempts to acquire the lock within the wait budget. The acquiring thread must close the lease.
+     * A zero budget makes one immediate attempt.
+     */
+    Optional<Lease> acquire(String key, Duration waitTime);
 
     interface Lease extends AutoCloseable {
         @Override

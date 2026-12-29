@@ -35,14 +35,14 @@ class RedisMediaArtifactCacheTest {
         var json = new ObjectMapper();
         when(settings.siliconflow()).thenReturn(new MediaProperties.SiliconFlow("https://example.test", "",
                 "image", "720x1280", "model", "voice", 44100, 1.0, 60, 0));
-        when(locks.acquire(startsWith("content:"), eq(Duration.ofMinutes(10)))).thenReturn(Optional.of(() -> {}));
+        when(locks.acquire(startsWith("content:"), eq(Duration.ZERO))).thenReturn(Optional.of(() -> {}));
         var old = new MediaArtifactCache.Artifact("/media/old.png", 0, "old", 1, List.of());
         var fresh = new MediaArtifactCache.Artifact("/media/fresh.png", 0, "fresh", 1, List.of());
         when(values.get(startsWith("dramaai:media:"))).thenReturn(json.writeValueAsString(old));
         when(storage.isAvailable(old.url())).thenReturn(true, false);
         when(storage.preserveCachedArtifact(eq(fresh.url()), anyString())).thenReturn("/media/cache/image.png");
         var cache = new RedisMediaArtifactCache(redis, json, settings, storage, locks, Duration.ofDays(7),
-                Duration.ofMinutes(10), Duration.ZERO, "siliconflow", 16);
+                Duration.ZERO, "siliconflow", 16);
 
         assertEquals(new MediaArtifactCache.Lookup(old, true), cache.getOrGenerate("image", "完整提示", () -> {
             fail("cache hit must skip external request");

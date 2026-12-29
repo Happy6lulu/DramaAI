@@ -35,6 +35,8 @@ import org.springframework.web.server.ResponseStatusException;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 
 @Service
@@ -104,23 +106,66 @@ public class GenerationWorkflow {
     }
 
     private boolean generateStep(StoryProject project, StoryShot shot, StepType step, Run run) {
+        return applyStep(shot, prepareAsyncStep(project, shot, step), run);
+    }
+
+    public record PreparedStep(StepType step, Lookup lookup, String error, String taskId, long costMs) {
+    }
+
+    public PreparedStep prepareAsyncStep(StoryProject project, StoryShot shot, StepType step) {
         if (hasArtifact(shot, step)) {
+            return new PreparedStep(step, null, null, null, 0);
+        }
+        long started = System.nanoTime();
+        try {
+            var lookup = callProvider(project, shot, step);
+            return new PreparedStep(step, lookup, null, null, 0);
+        } catch (RuntimeException exception) {
+            var failure = failureOf(exception);
+            return new PreparedStep(step, null, failure.message(), failure.taskId(), elapsedMs(started));
+        }
+    }
+
+    public List<PreparedStep> prepareAsyncAssets(StoryProject project, StoryShot shot, List<StepType> steps,
+                                                 Executor io) {
+        var pending = steps.stream().map(step ->
+                CompletableFuture.supplyAsync(() -> prepareAsyncStep(project, shot, step), io)).toList();
+        CompletableFuture.allOf(pending.toArray(CompletableFuture[]::new)).join();
+        return pending.stream().map(CompletableFuture::join).toList();
+    }
+
+    public void saveAsyncSteps(StoryShot shot, List<PreparedStep> results) {
+        var run = new Run(shot.getProjectId());
+        for (var result : results) {
+            applyStep(shot, result, run);
+        }
+        if (!run.failedShots.isEmpty()) {
+            updateStatus(shot, ShotStatus.FAILED);
+        }
+        if (run.rendered) {
+            clearAsyncFinalVideo(run.projectId);
+        }
+    }
+
+    public void finishFailedAsync(long projectId, List<StoryShot> shots) {
+        markShotsDone(shots);
+        finish(new Run(projectId), ProjectStatus.FAILED, null, 0);
+    }
+
+    private boolean applyStep(StoryShot shot, PreparedStep result, Run run) {
+        StepType step = result.step();
+        if (result.error() != null) {
+            updateStatus(shot, ShotStatus.FAILED);
+            run.failedShots.add(new FailedShot(shot.getId().toString(), shot.getShotIndex(), step,
+                    result.taskId(), result.error()));
+            log(run, shot.getId(), step, false, FAILED, result.taskId(), result.costMs(), result.error());
+            return false;
+        }
+        Lookup lookup = result.lookup();
+        if (lookup == null) {
             advanceReusedShot(shot);
             log(run, shot.getId(), step, true, DONE, null, 0, null);
             return true;
-        }
-
-        long started = System.nanoTime();
-        Lookup lookup;
-        try {
-            lookup = callProvider(project, shot, step);
-        } catch (RuntimeException exception) {
-            var failure = failureOf(exception);
-            updateStatus(shot, ShotStatus.FAILED);
-            run.failedShots.add(new FailedShot(shot.getId().toString(), shot.getShotIndex(), step,
-                    failure.taskId(), failure.message()));
-            log(run, shot.getId(), step, false, FAILED, failure.taskId(), elapsedMs(started), failure.message());
-            return false;
         }
 
         Artifact artifact = lookup.artifact();
@@ -148,10 +193,14 @@ public class GenerationWorkflow {
             return run.failedShots.getFirst().errorMsg();
         }
         if (run.rendered) {
-            projectMapper.update(null, projectUpdate(project.getId()).set(StoryProject::getFinalVideoUrl, null)
-                    .set(StoryProject::getTotalDurationMs, 0));
+            clearAsyncFinalVideo(project.getId());
         }
         return null;
+    }
+
+    private void clearAsyncFinalVideo(long projectId) {
+        projectMapper.update(null, projectUpdate(projectId).set(StoryProject::getFinalVideoUrl, null)
+                .set(StoryProject::getTotalDurationMs, 0));
     }
 
     public void setAsyncProjectStatus(long projectId, ProjectStatus status) {

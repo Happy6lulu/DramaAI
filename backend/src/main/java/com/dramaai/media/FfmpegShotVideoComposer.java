@@ -1,5 +1,7 @@
 package com.dramaai.media;
 
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
@@ -14,6 +16,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 
 @Component
@@ -23,19 +26,27 @@ public class FfmpegShotVideoComposer implements ShotVideoComposer {
     private final MediaProcessRunner processes;
     private final MediaProbeService probe;
     private final MediaProperties.Video settings;
+    private final Semaphore renderSlots;
 
     FfmpegShotVideoComposer(MediaStorageService storage, MediaProcessRunner processes,
                             MediaProbeService probe, MediaProperties properties) {
+        this(storage, processes, probe, properties, 2);
+    }
+
+    @Autowired
+    FfmpegShotVideoComposer(MediaStorageService storage, MediaProcessRunner processes, MediaProbeService probe,
+                            MediaProperties properties, @Value("${dramaai.media.video.render-concurrency:2}") int concurrency) {
         this.storage = storage;
         this.processes = processes;
         this.probe = probe;
         settings = properties.video();
-        if (settings.width() < 2 || settings.width() % 2 != 0 || settings.height() < 2 || settings.height() % 2 != 0
+        if (concurrency < 1 || settings.width() < 2 || settings.width() % 2 != 0 || settings.height() < 2 || settings.height() % 2 != 0
                 || settings.fps() < 1 || settings.videoTrackTimescale() < 1 || settings.audioSampleRate() < 1
                 || settings.audioChannels() < 1 || settings.timeoutSeconds() < 1
                 || settings.burnSubtitles() && !settings.subtitleFont().matches("[\\p{L}\\p{N} _-]{1,80}")) {
             throw new IllegalArgumentException("FFmpeg 输出或字幕配置无效");
         }
+        renderSlots = new Semaphore(concurrency, true);
     }
 
     @Override
@@ -52,7 +63,8 @@ public class FfmpegShotVideoComposer implements ShotVideoComposer {
             var audio = storage.resolve(request.audioUrl());
             var image = storage.resolve(request.imageUrl());
             Path shotRoot = destination.getParent().getParent();
-            if (!audio.startsWith(shotRoot) || !image.startsWith(shotRoot) || request.audioDurationMs() <= 0) {
+            if (!isShotInput(audio, shotRoot, "audio.mp3") || !isShotInput(image, shotRoot, "image.png")
+                    || request.audioDurationMs() <= 0) {
                 throw new MediaCallException("镜头输入路径或时长无效", taskId);
             }
             Path srt = audio.resolveSibling("shot.srt");
@@ -76,6 +88,11 @@ public class FfmpegShotVideoComposer implements ShotVideoComposer {
         } catch (IOException | IllegalArgumentException exception) {
             throw new MediaCallException("镜头媒体文件无法读取或保存", taskId);
         }
+    }
+
+    private boolean isShotInput(Path input, Path shotRoot, String name) {
+        return input.getFileName().toString().equals(name)
+                && (input.startsWith(shotRoot) || input.startsWith(storage.root().resolve("cache")));
     }
 
     @Override
@@ -249,7 +266,17 @@ public class FfmpegShotVideoComposer implements ShotVideoComposer {
     }
 
     private void run(List<String> command, Path directory, String operation, String taskId) {
-        processes.run(command, directory, Duration.ofSeconds(settings.timeoutSeconds()), operation, taskId);
+        try {
+            renderSlots.acquire();
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new MediaCallException(operation + " 已中断", taskId);
+        }
+        try {
+            processes.run(command, directory, Duration.ofSeconds(settings.timeoutSeconds()), operation, taskId);
+        } finally {
+            renderSlots.release();
+        }
     }
 
     private static String seconds(long milliseconds) {

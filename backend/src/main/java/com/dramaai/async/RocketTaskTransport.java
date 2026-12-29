@@ -54,7 +54,7 @@ class RocketTaskTransport implements TaskPublisher {
         consumer.setHeartbeatBrokerInterval(2000);
         consumer.setConsumeFromWhere(ConsumeFromWhere.CONSUME_FROM_FIRST_OFFSET);
         consumer.setConsumeMessageBatchMaxSize(1);
-        consumer.setConsumeThreadMin(2);
+        consumer.setConsumeThreadMin(4);
         consumer.setConsumeThreadMax(4);
         consumer.setMaxReconsumeTimes(maxRetries);
     }
